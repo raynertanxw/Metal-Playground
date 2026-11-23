@@ -94,7 +94,7 @@ class Renderer: NSObject, MTKViewDelegate {
     private let textPipelineState: MTLRenderPipelineState
     private let textSamplerState: MTLSamplerState
     private let textTriInstanceBuffer: MTLBuffer
-    private let textMaxGlyphCount: Int = 65536
+    private let textMaxGlyphCount: Int = 131072
     private var textTriInstanceBufferOffset = 0
     private var textGlyphInstancesPtr: UnsafeMutablePointer<GlyphInstanceData>
     private var textGlyphCount = 0

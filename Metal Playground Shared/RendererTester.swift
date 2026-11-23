@@ -10,9 +10,9 @@ import MetalKit
 struct RendererTester {
     public static func testUpdateGameState(renderer: Renderer) {
         testDrawEntitiesStressTest(renderer: renderer)
-        testDrawEntitiesShapes(renderer: renderer)
+//        testDrawEntitiesShapes(renderer: renderer)
         testDrawSprites(renderer: renderer)
-        testDrawTextWithBounds(renderer: renderer)
+//        testDrawTextWithBounds(renderer: renderer)
         testDrawAnimations(renderer: renderer)
 //        testDrawTextHeavy(renderer: renderer)
     }
@@ -220,8 +220,8 @@ struct RendererTester {
     private static var testDrawTextHeavy_lastTimestampSec: Int = -1
     private static var testDrawTextHeavy_gridTextMeshes: [TextMesh] = []
     private static func testDrawTextHeavy(renderer: Renderer) {
-        let xRepeat = 32
-        let yRepeat = 32
+        let xRepeat = 50
+        let yRepeat = 50
 
         // 1. Build all 576 static grid meshes once
         if testDrawTextHeavy_gridTextMeshes.isEmpty {
@@ -301,7 +301,7 @@ struct RendererTester {
                     testDrawTextHeavy_gridTextMeshes[meshIndex],
                     posX: posX,
                     posY: posY,
-                    fontSize: 48,
+                    fontSize: 16,
                     color: [r, g, b, 1.0]
                 )
                 meshIndex += 1
