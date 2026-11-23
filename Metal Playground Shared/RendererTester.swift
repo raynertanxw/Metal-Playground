@@ -9,11 +9,12 @@ import MetalKit
 
 struct RendererTester {
     public static func testUpdateGameState(renderer: Renderer) {
-        testDrawEntitiesStressTest(renderer: renderer)
+//        testDrawEntitiesStressTest(renderer: renderer)
 //        testDrawEntitiesShapes(renderer: renderer)
-        testDrawSprites(renderer: renderer)
-        testDrawTextWithBounds(renderer: renderer)
-        testDrawAnimations(renderer: renderer)
+//        testDrawSprites(renderer: renderer)
+//        testDrawTextWithBounds(renderer: renderer)
+//        testDrawAnimations(renderer: renderer)
+        testDrawTextHeavy(renderer: renderer)
     }
     
     private static func testDrawAnimations(renderer: Renderer) {
@@ -183,5 +184,47 @@ struct RendererTester {
             posY: Float(-20 + renderer.screenSize.height / 2.0),
             fontSize: 48,
             color: [0.3, 0.2, 0.7, 1.0])
+    }
+    
+    private static func testDrawTextHeavy(renderer: Renderer) {
+        // Testing for text bounds checking
+        let fontSize: Float = 96
+        let now = Date().timeIntervalSince1970
+        let text = "Hello, SDF\nWorld!\n\n\(Int(now))"
+        let textBounds = renderer.measureTextBounds(for: text, withSize: fontSize)
+        renderer.drawEntityCircle(x: -Float(textBounds.width / 2.0),
+                            y: Float(textBounds.height / 2.0),
+                            radius: 16, color: SIMD4<Float>.one)
+        renderer.drawEntityRect(
+            x: -Float(textBounds.width / 2.0),
+            y: -(textBounds.height / 2.0),
+            width: textBounds.width,
+            height: textBounds.height,
+            color: SIMD4<Float>(0,1.0,1.0,0.25))
+        
+        let color: SIMD4<Float> = [0.9, 0.9, 0.1, 1.0] // Yellow
+        renderer.drawText(
+            text: text,
+            posX: -Float(textBounds.width / 2.0),
+            posY: Float(textBounds.height / 2.0),
+            fontSize: fontSize,
+            color: color,
+        )
+        
+        
+        let xRepeat = 24
+        let yRepeat = 24
+        for x in 0..<xRepeat {
+            let offsetX = Float(renderer.screenSize.width) / Float(xRepeat) * Float(x)
+            for y in 0..<yRepeat {
+                let offsetY = Float(renderer.screenSize.height) / Float(yRepeat) * Float(y)
+                renderer.drawText(
+                    text: "I'M \(x), \(y)",
+                    posX: Float(20 - renderer.screenSize.width / 2.0) + offsetX + cos(renderer.time * 15.0 + Float(y)) * 4.0,
+                    posY: Float(-20 + renderer.screenSize.height / 2.0) - offsetY + sin(renderer.time * 10.0 + Float(x)) * 8.0,
+                    fontSize: 48,
+                    color: [0.3 + sin(Float(x)), 0.2 + sin(renderer.time * Float(x+y)), 0.7 + cos(Float(y)), 1.0])
+            }
+        }
     }
 }

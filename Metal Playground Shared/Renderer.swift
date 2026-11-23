@@ -93,7 +93,7 @@ class Renderer: NSObject, MTKViewDelegate {
     private let textPipelineState: MTLRenderPipelineState
     private let textSamplerState: MTLSamplerState
     private var textTriVertexBuffer: MTLBuffer!
-    private let textMaxVertexCount: Int = 4096 * 6
+    private let textMaxVertexCount: Int = 4096 * 32
     private var textTriInstanceBufferOffset = 0
     private var textVertexBufferPtr: UnsafeMutablePointer<TextVertex>
     private var textVertexCount = 0
