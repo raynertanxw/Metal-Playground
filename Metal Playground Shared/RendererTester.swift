@@ -9,11 +9,11 @@ import MetalKit
 
 struct RendererTester {
     public static func testUpdateGameState(renderer: Renderer) {
-//        testDrawEntitiesStressTest(renderer: renderer)
-//        testDrawEntitiesShapes(renderer: renderer)
-//        testDrawSprites(renderer: renderer)
+        testDrawEntitiesStressTest(renderer: renderer)
+        testDrawEntitiesShapes(renderer: renderer)
+        testDrawSprites(renderer: renderer)
         testDrawTextWithBounds(renderer: renderer)
-//        testDrawAnimations(renderer: renderer)
+        testDrawAnimations(renderer: renderer)
 //        testDrawTextHeavy(renderer: renderer)
     }
     
@@ -168,7 +168,7 @@ struct RendererTester {
 
         // 2. Build the static top-left label once
         if testDrawTextWithBounds_greetingTextMesh == nil {
-            testDrawTextWithBounds_greetingTextMesh = renderer.makeTextMesh(for: "HELLO       AGAIN!!!")
+            testDrawTextWithBounds_greetingTextMesh = renderer.makeTextMesh(for: "HELLO       AGAIN!!! +_=-)(*&^%$#@\\}{[]/?.,><|;:'\"`~")
         }
 
         // 3. Draw center text + bounding shapes using O(1) cached bounds

@@ -61,7 +61,7 @@ class Renderer: NSObject, MTKViewDelegate {
 
     
     // TODO: Use Arguement buffers to pass multiple texture atlasses?
-    private var mainAtlasTexture: MTLTexture!
+    private let mainAtlasTexture: MTLTexture
     private var mainAtlasUVRects: [String: AtlasUVRect] = [:]
     private let atlasSamplerState: MTLSamplerState
     
@@ -93,7 +93,7 @@ class Renderer: NSObject, MTKViewDelegate {
     
     private let textPipelineState: MTLRenderPipelineState
     private let textSamplerState: MTLSamplerState
-    private var textTriInstanceBuffer: MTLBuffer!
+    private let textTriInstanceBuffer: MTLBuffer
     private let textMaxGlyphCount: Int = 65536
     private var textTriInstanceBufferOffset = 0
     private var textGlyphInstancesPtr: UnsafeMutablePointer<GlyphInstanceData>
@@ -123,6 +123,7 @@ class Renderer: NSObject, MTKViewDelegate {
     
     
     // MARK: - GAME RELATED
+    private var lastFrameTimestamp: CFTimeInterval = 0
     private(set) var time: Float = 0
     
     // MARK: - INIT
@@ -167,6 +168,16 @@ class Renderer: NSObject, MTKViewDelegate {
 
         
         super.init()
+        
+        if mtkView.drawableSize.width > 0 && mtkView.drawableSize.height > 0 {
+            self.mtkView(mtkView, drawableSizeWillChange: mtkView.drawableSize)
+        }
+    }
+    
+    deinit {
+        drawBatchesPtr.deallocate()
+        nextStartIndexForTypePtr.deallocate()
+        strideSizesPtr.deallocate()
     }
     
     private class func buildEntityBuffers(device: MTLDevice, vertices entityBaseSquareVertices: [EntityVertex], maxCount entityMaxInstanceCount: Int) -> (MTLBuffer, MTLBuffer) {
@@ -287,7 +298,7 @@ class Renderer: NSObject, MTKViewDelegate {
         }
         
         let contents = try! String(contentsOf: url, encoding: .utf8)
-        let allLines = contents.split(separator: "\n")
+        let allLines = contents.split(whereSeparator: { $0.isNewline })
         let textureSize: Float
         
         if let firstLine = allLines.first {
@@ -382,7 +393,11 @@ class Renderer: NSObject, MTKViewDelegate {
             textGlyphCount = 0
 
             
-            time += 1.0 / Float(view.preferredFramesPerSecond)
+            let now = CACurrentMediaTime()
+            if lastFrameTimestamp > 0 {
+                time += Float(min(now - lastFrameTimestamp, 0.1))
+            }
+            lastFrameTimestamp = now
             RendererTester.testUpdateGameState(renderer: self)
             
             /// Delay getting the currentRenderPassDescriptor until we absolutely need it to avoid
@@ -533,7 +548,10 @@ class Renderer: NSObject, MTKViewDelegate {
     func drawSprite(spriteName: String, x: Float, y: Float, width: Float, height: Float, color: SIMD4<Float>, rotationRadians: Float = 0) {
         // TODO: Handle if from another atlas
         let index = addToDrawBatchAndGetAdjustedIndex(type: .entity, increment: 1)
-        let uvRect = mainAtlasUVRects[spriteName]!
+        guard let uvRect = mainAtlasUVRects[spriteName] else {
+            assertionFailure("Missing sprite: \(spriteName)")
+            return
+        }
         entityInstancesPtr[index] = EntityInstanceData(
             transform: float4x4(tx: x, ty: y, scaleX: width, scaleY: height, rotationZ: rotationRadians),
             color: color,
@@ -737,7 +755,7 @@ class Renderer: NSObject, MTKViewDelegate {
             }
             
             guard let glyph = fontGlyphs[unicode] else {
-                previousChar = unicode
+                previousChar = 0
                 continue
             }
             
