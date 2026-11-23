@@ -218,15 +218,15 @@ struct RendererTester {
     private static var testDrawTextHeavy_lastTimestampSec: Int = -1
     private static var testDrawTextHeavy_gridTextMeshes: [TextMesh] = []
     private static func testDrawTextHeavy(renderer: Renderer) {
-        let xRepeat = 24
-        let yRepeat = 24
+        let xRepeat = 32
+        let yRepeat = 32
 
         // 1. Build all 576 static grid meshes once
         if testDrawTextHeavy_gridTextMeshes.isEmpty {
             testDrawTextHeavy_gridTextMeshes.reserveCapacity(xRepeat * yRepeat)
             for x in 0..<xRepeat {
                 for y in 0..<yRepeat {
-                    testDrawTextHeavy_gridTextMeshes.append(renderer.makeTextMesh(for: "I'M \(x), \(y)"))
+                    testDrawTextHeavy_gridTextMeshes.append(renderer.makeTextMesh(for: "I'M \(x), \(y) A LONG TEXT HERE AND THERE"))
                 }
             }
         }
