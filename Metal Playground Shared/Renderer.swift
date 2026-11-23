@@ -635,39 +635,175 @@ class Renderer: NSObject, MTKViewDelegate {
     }
     
     
-    // MARK: - Text Drawing Functions
+    // MARK: - Text Mesh Building (Explicit Caller-Owned Cache)
+    func makeTextMesh(for text: String) -> TextMesh {
+        var vertices: [LocalTextVertex] = []
+        let size = buildLocalVertices(for: text, into: &vertices)
+        return TextMesh(text: text, vertices: vertices, unscaledSize: size)
+    }
+
+    func updateTextMesh(_ mesh: inout TextMesh, text: String) {
+        guard mesh.text != text else { return }
+        mesh = TextMesh(
+            text: text,
+            vertices: mesh.vertices,
+            unscaledSize: buildLocalVertices(for: text, into: &mesh.vertices)
+        )
+    }
+
+    // MARK: - Text Drawing (Cached SIMD Path)
+    func drawText(_ mesh: TextMesh,
+                  posX: Float, posY: Float,
+                  fontSize: Float,
+                  color: SIMD4<Float>) {
+        guard !mesh.isEmpty else { return }
+        
+        let count = mesh.vertices.count
+        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: count)
+        let origin = SIMD2<Float>(posX, posY)
+        let dst = textVertexBufferPtr.advanced(by: startIndex)
+        
+        mesh.vertices.withUnsafeBufferPointer { src in
+            for i in 0..<count {
+                let v = src[i]
+                dst[i] = TextVertex(
+                    position: origin + v.position * fontSize,
+                    uv: v.uv,
+                    textColor: color
+                )
+            }
+        }
+        textVertexCount += count
+    }
+
+    // MARK: - Text Drawing (Zero-Allocation Direct Path for Every-Frame Dynamic Text)
     func drawText(text: String,
                   posX: Float, posY: Float,
                   fontSize: Float,
                   color: SIMD4<Float>) {
+        let maxVertices = text.unicodeScalars.count * 6
+        guard maxVertices > 0 else { return }
         
-        // TODO: Assert precondition that not beyond certain point in text.
-        guard !text.isEmpty else { return }
+        let prevBatchType = curDrawBatchType
+        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: maxVertices)
+        let dst = textVertexBufferPtr.advanced(by: startIndex)
         
-        let vertices = buildMesh(for: text, posX: posX, posY: posY, withSize: fontSize, color: color)
-        guard !vertices.isEmpty else { return }
+        let actualCount = writeDirectMesh(
+            for: text,
+            posX: posX,
+            posY: posY,
+            fontSize: fontSize,
+            color: color,
+            destPtr: dst
+        )
         
-        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: vertices.count)
-        for index in 0..<vertices.count {
-            textVertexBufferPtr[startIndex + index] = vertices[index]
+        // Reclaim unused buffer slots if whitespace/control characters were skipped
+        if actualCount < maxVertices {
+            let unused = maxVertices - actualCount
+            nextStartIndexForTypePtr[DrawBatchType.text.rawValue] -= unused
+            
+            if actualCount == 0 && prevBatchType != .text {
+                drawBatchCount -= 1
+                curDrawBatchType = drawBatchCount > 0 ? drawBatchesPtr[drawBatchCount - 1].type : .none
+            } else {
+                drawBatchesPtr[drawBatchCount - 1].count -= unused
+            }
         }
-        textVertexCount += vertices.count
+        
+        textVertexCount += actualCount
     }
-
     
-    private func buildMesh(for text: String, posX: Float, posY: Float, withSize fontSize: Float, color: SIMD4<Float>) -> [TextVertex] {
-        var vertices: [TextVertex] = []
+    private func buildLocalVertices(for text: String, into vertices: inout [LocalTextVertex]) -> SIMD2<Float> {
+        vertices.removeAll(keepingCapacity: true)
+        guard !text.isEmpty else { return .zero }
+        vertices.reserveCapacity(text.unicodeScalars.count * 6)
+        
         let atlasWidth = Float(fontAtlas.atlas.width)
         let atlasHeight = Float(fontAtlas.atlas.height)
+        let invEmSize = 1.0 / Float(fontAtlas.metrics.emSize)
         
-        let scale = Float(fontSize) / Float(fontAtlas.metrics.emSize)
+        let lineHeight = Float(fontAtlas.metrics.lineHeight) * invEmSize
+        let ascender = Float(fontAtlas.metrics.ascender) * invEmSize
+        
+        var cursorX: Float = 0
+        var cursorY: Float = -ascender
+        var maxXInLine: Float = 0
+        var maxLineWidth: Float = 0
+        var lineCount = 1
+        var previousChar: UInt32 = 0
+        
+        for char in text.unicodeScalars {
+            if char == "\n" {
+                maxLineWidth = max(maxLineWidth, maxXInLine)
+                cursorX = 0
+                maxXInLine = 0
+                cursorY -= lineHeight
+                lineCount += 1
+                previousChar = 0
+                continue
+            }
+            
+            let unicode = char.value
+            if previousChar != 0 {
+                let key = (UInt64(previousChar) << 32) | UInt64(unicode)
+                if let kern = fontKerning[key] {
+                    cursorX += Float(kern.advance) * invEmSize
+                }
+            }
+            
+            guard let glyph = fontGlyphs[unicode] else {
+                previousChar = unicode
+                continue
+            }
+            
+            if let plane = glyph.planeBounds, let atlas = glyph.atlasBounds {
+                let x0 = cursorX + Float(plane.left) * invEmSize
+                let y0 = cursorY + Float(plane.bottom) * invEmSize
+                let x1 = cursorX + Float(plane.right) * invEmSize
+                let y1 = cursorY + Float(plane.top) * invEmSize
+                
+                maxXInLine = max(maxXInLine, x1)
+                
+                let u0 = Float(atlas.left) / atlasWidth
+                let u1 = Float(atlas.right) / atlasWidth
+                let v0 = Float(atlasHeight - Float(atlas.top)) / atlasHeight
+                let v1 = Float(atlasHeight - Float(atlas.bottom)) / atlasHeight
+                
+                let topLeft     = LocalTextVertex(position: [x0, y1], uv: [u0, v0])
+                let topRight    = LocalTextVertex(position: [x1, y1], uv: [u1, v0])
+                let bottomLeft  = LocalTextVertex(position: [x0, y0], uv: [u0, v1])
+                let bottomRight = LocalTextVertex(position: [x1, y0], uv: [u1, v1])
+                
+                vertices.append(contentsOf: [
+                    bottomLeft, bottomRight, topRight,
+                    bottomLeft, topRight, topLeft
+                ])
+            } else {
+                maxXInLine = max(maxXInLine, cursorX + Float(glyph.advance) * invEmSize)
+            }
+            
+            cursorX += Float(glyph.advance) * invEmSize
+            previousChar = unicode
+        }
+        
+        return SIMD2<Float>(max(maxLineWidth, maxXInLine), Float(lineCount) * lineHeight)
+    }
+
+    private func writeDirectMesh(for text: String,
+                                 posX: Float, posY: Float,
+                                 fontSize: Float,
+                                 color: SIMD4<Float>,
+                                 destPtr: UnsafeMutablePointer<TextVertex>) -> Int {
+        let atlasWidth = Float(fontAtlas.atlas.width)
+        let atlasHeight = Float(fontAtlas.atlas.height)
+        let scale = fontSize / Float(fontAtlas.metrics.emSize)
         let lineHeight = Float(fontAtlas.metrics.lineHeight) * scale
         let ascender = Float(fontAtlas.metrics.ascender) * scale
         
         var cursorX = posX
-        var cursorY = posY - ascender // shift down so top of first line is at origin.y
-        
+        var cursorY = posY - ascender
         var previousChar: UInt32 = 0
+        var vertexIndex = 0
         
         for char in text.unicodeScalars {
             if char == "\n" {
@@ -678,8 +814,6 @@ class Renderer: NSObject, MTKViewDelegate {
             }
             
             let unicode = char.value
-            
-            // Kerning
             if previousChar != 0 {
                 let key = (UInt64(previousChar) << 32) | UInt64(unicode)
                 if let kern = fontKerning[key] {
@@ -691,89 +825,37 @@ class Renderer: NSObject, MTKViewDelegate {
                 previousChar = unicode
                 continue
             }
-
-            // Skip rendering, but still apply advance if glyph has no visible bounds (e.g. space)
+            
             if let plane = glyph.planeBounds, let atlas = glyph.atlasBounds {
                 let x0 = cursorX + Float(plane.left) * scale
                 let y0 = cursorY + Float(plane.bottom) * scale
                 let x1 = cursorX + Float(plane.right) * scale
                 let y1 = cursorY + Float(plane.top) * scale
-
+                
                 let u0 = Float(atlas.left) / atlasWidth
                 let u1 = Float(atlas.right) / atlasWidth
                 let v0 = Float(atlasHeight - Float(atlas.top)) / atlasHeight
                 let v1 = Float(atlasHeight - Float(atlas.bottom)) / atlasHeight
-
+                
                 let topLeft     = TextVertex(position: [x0, y1], uv: [u0, v0], textColor: color)
                 let topRight    = TextVertex(position: [x1, y1], uv: [u1, v0], textColor: color)
                 let bottomLeft  = TextVertex(position: [x0, y0], uv: [u0, v1], textColor: color)
                 let bottomRight = TextVertex(position: [x1, y0], uv: [u1, v1], textColor: color)
-
-                vertices.append(contentsOf: [
-                    bottomLeft, bottomRight, topRight,
-                    bottomLeft, topRight, topLeft
-                ])
+                
+                destPtr[vertexIndex]     = bottomLeft
+                destPtr[vertexIndex + 1] = bottomRight
+                destPtr[vertexIndex + 2] = topRight
+                destPtr[vertexIndex + 3] = bottomLeft
+                destPtr[vertexIndex + 4] = topRight
+                destPtr[vertexIndex + 5] = topLeft
+                vertexIndex += 6
             }
-
-            // Always apply advance even if glyph wasn't rendered (e.g. space)
+            
             cursorX += Float(glyph.advance) * scale
             previousChar = unicode
         }
         
-        return vertices
-    }
-    
-    public func measureTextBounds(for text: String, withSize fontSize: Float) -> (width: Float, height: Float) {
-        let scale = fontSize / Float(fontAtlas.metrics.emSize)
-        let lineHeight = Float(fontAtlas.metrics.lineHeight) * scale
-        
-        var maxXInLine: Float = 0
-        var maxLineWidth: Float = 0
-        var cursorX: Float = 0
-        var lineCount = 1
-        
-        var previousChar: UInt32 = 0
-        
-        for char in text.unicodeScalars {
-            if char == "\n" {
-                maxLineWidth = max(maxLineWidth, maxXInLine)
-                cursorX = 0
-                maxXInLine = 0
-                lineCount += 1
-                previousChar = 0
-                continue
-            }
-            
-            let unicode = char.value
-            
-            if previousChar != 0 {
-                let key = (UInt64(previousChar) << 32) | UInt64(unicode)
-                if let kern = fontKerning[key] {
-                    cursorX += Float(kern.advance) * scale
-                }
-            }
-            
-            if let glyph = fontGlyphs[unicode] {
-                // Even if no planeBounds, space still moves the cursor
-                if let plane = glyph.planeBounds {
-                    let glyphRight = cursorX + Float(plane.right) * scale
-                    maxXInLine = max(maxXInLine, glyphRight)
-                } else {
-                    // Approximate advance-only glyphs to still extend line length
-                    let glyphRight = cursorX + Float(glyph.advance) * scale
-                    maxXInLine = max(maxXInLine, glyphRight)
-                }
-                
-                cursorX += Float(glyph.advance) * scale
-            }
-            
-            previousChar = unicode
-        }
-        
-        let textWidth = max(maxLineWidth, maxXInLine)
-        let textHeight = Float(lineCount) * lineHeight
-        
-        return (textWidth, textHeight)
+        return vertexIndex
     }
 }
 
@@ -827,6 +909,24 @@ extension float4x4 {
             SIMD4<Float>(     0,      0, 1, 0),
             SIMD4<Float>(     0,      0, 0, 1)
         ))
+    }
+}
+
+// MARK: - Text Structs
+struct LocalTextVertex {
+    var position: SIMD2<Float>
+    var uv: SIMD2<Float>
+}
+
+struct TextMesh {
+    private(set) var text: String
+    fileprivate var vertices: [LocalTextVertex]
+    private(set) var unscaledSize: SIMD2<Float>
+    
+    var isEmpty: Bool { vertices.isEmpty }
+    
+    func measureBounds(fontSize: Float) -> (width: Float, height: Float) {
+        return (unscaledSize.x * fontSize, unscaledSize.y * fontSize)
     }
 }
 

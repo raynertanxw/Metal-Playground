@@ -152,78 +152,157 @@ struct RendererTester {
         renderer.drawEntityRect(x: -600, y:-600, width: 48, height: 1200, r: 0, g: 255, b: 0, a: 128)
     }
     
+    private static var testDrawTextWithBounds_boundsCenterMesh: TextMesh?
+    private static var testDrawTextWithBounds_boundsLastTimestampSec: Int = -1
+    private static var testDrawTextWithBounds_greetingTextMesh: TextMesh?
     private static func testDrawTextWithBounds(renderer: Renderer) {
-        // Testing for text bounds checking
-        let fontSize: Float = 96
-        let now = Date().timeIntervalSince1970
-        let text = "Hello, SDF\nWorld!\n\n\(Int(now))"
-        let textBounds = renderer.measureTextBounds(for: text, withSize: fontSize)
-        renderer.drawEntityCircle(x: -Float(textBounds.width / 2.0),
-                            y: Float(textBounds.height / 2.0),
-                            radius: 16, color: SIMD4<Float>.one)
-        renderer.drawEntityRect(
-            x: -Float(textBounds.width / 2.0),
-            y: -(textBounds.height / 2.0),
-            width: textBounds.width,
-            height: textBounds.height,
-            color: SIMD4<Float>(0,1.0,1.0,0.25))
-        
-        let color: SIMD4<Float> = [0.9, 0.9, 0.1, 1.0] // Yellow
-        renderer.drawText(
-            text: text,
-            posX: -Float(textBounds.width / 2.0),
-            posY: Float(textBounds.height / 2.0),
-            fontSize: fontSize,
-            color: color,
-        )
-        
-        
-        renderer.drawText(
-            text: "HELLO       AGAIN!!!",
-            posX: Float(20 - renderer.screenSize.width / 2.0),
-            posY: Float(-20 + renderer.screenSize.height / 2.0),
-            fontSize: 48,
-            color: [0.3, 0.2, 0.7, 1.0])
+        // 1. Rebuild the center label only when the integer second changes
+        let currentSec = Int(Date().timeIntervalSince1970)
+        if testDrawTextWithBounds_boundsCenterMesh == nil {
+            testDrawTextWithBounds_boundsCenterMesh = renderer.makeTextMesh(for: "Hello, SDF\nWorld!\n\n\(currentSec)")
+            testDrawTextWithBounds_boundsLastTimestampSec = currentSec
+        } else if currentSec != testDrawTextWithBounds_boundsLastTimestampSec {
+            testDrawTextWithBounds_boundsLastTimestampSec = currentSec
+            renderer.updateTextMesh(&testDrawTextWithBounds_boundsCenterMesh!, text: "Hello, SDF\nWorld!\n\n\(currentSec)")
+        }
+
+        // 2. Build the static top-left label once
+        if testDrawTextWithBounds_greetingTextMesh == nil {
+            testDrawTextWithBounds_greetingTextMesh = renderer.makeTextMesh(for: "HELLO       AGAIN!!!")
+        }
+
+        // 3. Draw center text + bounding shapes using O(1) cached bounds
+        if let centerMesh = testDrawTextWithBounds_boundsCenterMesh {
+            let fontSize: Float = 96
+            let textBounds = centerMesh.measureBounds(fontSize: fontSize)
+            let halfWidth = textBounds.width * 0.5
+            let halfHeight = textBounds.height * 0.5
+
+            renderer.drawEntityCircle(
+                x: -halfWidth,
+                y: halfHeight,
+                radius: 16,
+                color: .one
+            )
+            renderer.drawEntityRect(
+                x: -halfWidth,
+                y: -halfHeight,
+                width: textBounds.width,
+                height: textBounds.height,
+                color: SIMD4<Float>(0, 1.0, 1.0, 0.25)
+            )
+
+            let color: SIMD4<Float> = [0.9, 0.9, 0.1, 1.0] // Yellow
+            renderer.drawText(
+                centerMesh,
+                posX: -halfWidth,
+                posY: halfHeight,
+                fontSize: fontSize,
+                color: color
+            )
+        }
+
+        // 4. Draw static top-left label
+        if let greetingMesh = testDrawTextWithBounds_greetingTextMesh {
+            renderer.drawText(
+                greetingMesh,
+                posX: Float(20.0 - renderer.screenSize.width * 0.5),
+                posY: Float(-20.0 + renderer.screenSize.height * 0.5),
+                fontSize: 48,
+                color: [0.3, 0.2, 0.7, 1.0]
+            )
+        }
     }
     
+    private static var testDrawTextHeavy_centerTextMesh: TextMesh?
+    private static var testDrawTextHeavy_lastTimestampSec: Int = -1
+    private static var testDrawTextHeavy_gridTextMeshes: [TextMesh] = []
     private static func testDrawTextHeavy(renderer: Renderer) {
-        // Testing for text bounds checking
-        let fontSize: Float = 96
-        let now = Date().timeIntervalSince1970
-        let text = "Hello, SDF\nWorld!\n\n\(Int(now))"
-        let textBounds = renderer.measureTextBounds(for: text, withSize: fontSize)
-        renderer.drawEntityCircle(x: -Float(textBounds.width / 2.0),
-                            y: Float(textBounds.height / 2.0),
-                            radius: 16, color: SIMD4<Float>.one)
-        renderer.drawEntityRect(
-            x: -Float(textBounds.width / 2.0),
-            y: -(textBounds.height / 2.0),
-            width: textBounds.width,
-            height: textBounds.height,
-            color: SIMD4<Float>(0,1.0,1.0,0.25))
-        
-        let color: SIMD4<Float> = [0.9, 0.9, 0.1, 1.0] // Yellow
-        renderer.drawText(
-            text: text,
-            posX: -Float(textBounds.width / 2.0),
-            posY: Float(textBounds.height / 2.0),
-            fontSize: fontSize,
-            color: color,
-        )
-        
-        
         let xRepeat = 24
         let yRepeat = 24
+
+        // 1. Build all 576 static grid meshes once
+        if testDrawTextHeavy_gridTextMeshes.isEmpty {
+            testDrawTextHeavy_gridTextMeshes.reserveCapacity(xRepeat * yRepeat)
+            for x in 0..<xRepeat {
+                for y in 0..<yRepeat {
+                    testDrawTextHeavy_gridTextMeshes.append(renderer.makeTextMesh(for: "I'M \(x), \(y)"))
+                }
+            }
+        }
+
+        // 2. Rebuild the center label only when the integer second ticks over (once per 60 frames)
+        let currentSec = Int(Date().timeIntervalSince1970)
+        if testDrawTextHeavy_centerTextMesh == nil {
+            testDrawTextHeavy_centerTextMesh = renderer.makeTextMesh(for: "Hello, SDF\nWorld!\n\n\(currentSec)")
+            testDrawTextHeavy_lastTimestampSec = currentSec
+        } else if currentSec != testDrawTextHeavy_lastTimestampSec {
+            testDrawTextHeavy_lastTimestampSec = currentSec
+            renderer.updateTextMesh(&testDrawTextHeavy_centerTextMesh!, text: "Hello, SDF\nWorld!\n\n\(currentSec)")
+        }
+
+        // 3. Draw center text + bounding shapes using O(1) cached bounds
+        if let centerMesh = testDrawTextHeavy_centerTextMesh {
+            let fontSize: Float = 96
+            let textBounds = centerMesh.measureBounds(fontSize: fontSize)
+            let halfWidth = textBounds.width * 0.5
+            let halfHeight = textBounds.height * 0.5
+
+            renderer.drawEntityCircle(
+                x: -halfWidth,
+                y: halfHeight,
+                radius: 16,
+                color: .one
+            )
+            renderer.drawEntityRect(
+                x: -halfWidth,
+                y: -halfHeight,
+                width: textBounds.width,
+                height: textBounds.height,
+                color: SIMD4<Float>(0, 1.0, 1.0, 0.25)
+            )
+
+            let color: SIMD4<Float> = [0.9, 0.9, 0.1, 1.0] // Yellow
+            renderer.drawText(
+                centerMesh,
+                posX: -halfWidth,
+                posY: halfHeight,
+                fontSize: fontSize,
+                color: color
+            )
+        }
+
+        // 4. Draw all 576 cached grid meshes with per-frame animated position & color
+        let screenWidth = Float(renderer.screenSize.width)
+        let screenHeight = Float(renderer.screenSize.height)
+        let stepX = screenWidth / Float(xRepeat)
+        let stepY = screenHeight / Float(yRepeat)
+        let baseX = 20.0 - screenWidth * 0.5
+        let baseY = -20.0 + screenHeight * 0.5
+
+        var meshIndex = 0
         for x in 0..<xRepeat {
-            let offsetX = Float(renderer.screenSize.width) / Float(xRepeat) * Float(x)
+            let fx = Float(x)
+            let offsetX = stepX * fx
+            let r = 0.3 + sin(fx)
+
             for y in 0..<yRepeat {
-                let offsetY = Float(renderer.screenSize.height) / Float(yRepeat) * Float(y)
+                let fy = Float(y)
+                let offsetY = stepY * fy
+
+                let posX = baseX + offsetX + cos(renderer.time * 15.0 + fy) * 4.0
+                let posY = baseY - offsetY + sin(renderer.time * 10.0 + fx) * 8.0
+                let g = 0.2 + sin(renderer.time * Float(x + y))
+                let b = 0.7 + cos(fy)
+
                 renderer.drawText(
-                    text: "I'M \(x), \(y)",
-                    posX: Float(20 - renderer.screenSize.width / 2.0) + offsetX + cos(renderer.time * 15.0 + Float(y)) * 4.0,
-                    posY: Float(-20 + renderer.screenSize.height / 2.0) - offsetY + sin(renderer.time * 10.0 + Float(x)) * 8.0,
+                    testDrawTextHeavy_gridTextMeshes[meshIndex],
+                    posX: posX,
+                    posY: posY,
                     fontSize: 48,
-                    color: [0.3 + sin(Float(x)), 0.2 + sin(renderer.time * Float(x+y)), 0.7 + cos(Float(y)), 1.0])
+                    color: [r, g, b, 1.0]
+                )
+                meshIndex += 1
             }
         }
     }
