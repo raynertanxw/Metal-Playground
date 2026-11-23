@@ -29,10 +29,11 @@ struct EntityInstanceData {
     var __padding: (UInt32, UInt32, UInt32) = (0,0,0) // 12 bytes
 }
 
-struct TextVertex {
-    var position: SIMD2<Float>
-    var uv: SIMD2<Float>
-    var textColor: SIMD4<Float>
+struct GlyphInstanceData {
+    var posRect: SIMD4<Float>            // 16 bytes (x0, y0, x1, y1)
+    var uvRect: SIMD4<Float>             // 16 bytes (u0, v0, u1, v1)
+    var textColor: SIMD4<Float>          // 16 bytes (r, g, b, a)
+    var __padding: SIMD4<UInt32> = .zero // 16 bytes -> 64 bytes total
 }
 
 struct TextFragmentUniforms {
@@ -92,11 +93,11 @@ class Renderer: NSObject, MTKViewDelegate {
     
     private let textPipelineState: MTLRenderPipelineState
     private let textSamplerState: MTLSamplerState
-    private var textTriVertexBuffer: MTLBuffer!
-    private let textMaxVertexCount: Int = 6 * 65536
+    private var textTriInstanceBuffer: MTLBuffer!
+    private let textMaxGlyphCount: Int = 65536
     private var textTriInstanceBufferOffset = 0
-    private var textVertexBufferPtr: UnsafeMutablePointer<TextVertex>
-    private var textVertexCount = 0
+    private var textGlyphInstancesPtr: UnsafeMutablePointer<GlyphInstanceData>
+    private var textGlyphCount = 0
     
     
     // MARK: - Draw Command Batching
@@ -128,7 +129,7 @@ class Renderer: NSObject, MTKViewDelegate {
     init?(mtkView: MTKView) {
         // TODO: Figure out how to assert the padding and stride of the shader structs too!
         assert(MemoryLayout<EntityInstanceData>.stride == 128);
-        assert(MemoryLayout<TextVertex>.stride == 32);
+        assert(MemoryLayout<GlyphInstanceData>.stride == 64);
         
         self.inFlightSemaphore = DispatchSemaphore(value: Self.maxBuffersInFlight)
         
@@ -138,7 +139,7 @@ class Renderer: NSObject, MTKViewDelegate {
         self.strideSizesPtr = .allocate(capacity: DrawBatchType.count.rawValue)
         self.strideSizesPtr.initialize(repeating: 0, count: DrawBatchType.count.rawValue)
         self.strideSizesPtr[DrawBatchType.entity.rawValue] = MemoryLayout<EntityInstanceData>.stride
-        self.strideSizesPtr[DrawBatchType.text.rawValue] = MemoryLayout<TextVertex>.stride
+        self.strideSizesPtr[DrawBatchType.text.rawValue] = MemoryLayout<GlyphInstanceData>.stride
 
         guard let device = mtkView.device else { fatalError("Unable to obtain MTLDevice from MTKView") }
         self.device = device
@@ -150,8 +151,8 @@ class Renderer: NSObject, MTKViewDelegate {
         self.entityInstancesPtr = UnsafeMutableRawPointer(entityTriInstanceBuffer.contents()).bindMemory(to: EntityInstanceData.self, capacity: entityMaxInstanceCount)
         
         // Build Text Buffers
-        self.textTriVertexBuffer = Self.buildTextBuffers(device: device, maxSize:   textMaxVertexCount)
-        self.textVertexBufferPtr = UnsafeMutableRawPointer(textTriVertexBuffer.contents()).bindMemory(to: TextVertex.self, capacity: textMaxVertexCount)
+        self.textTriInstanceBuffer = Self.buildTextBuffers(device: device, maxGlyphs: textMaxGlyphCount)
+        self.textGlyphInstancesPtr = UnsafeMutableRawPointer(textTriInstanceBuffer.contents()).bindMemory(to: GlyphInstanceData.self, capacity: textMaxGlyphCount)
 
         // Build Pipelines & Descriptors & Misc
         (self.entityPipelineState, self.atlasSamplerState) = Self.buildEntityPipeline(device: device, mtkView: mtkView)
@@ -184,15 +185,15 @@ class Renderer: NSObject, MTKViewDelegate {
         return (entityVertexBuffer, entityTriInstanceBuffer)
     }
     
-    private class func buildTextBuffers(device: MTLDevice, maxSize vertexBufferCapacity: Int) -> (MTLBuffer) {
-        let textTriInstanceBufferSize = MemoryLayout<TextVertex>.stride * vertexBufferCapacity * maxBuffersInFlight
-        guard let textTriVertexBuffer = device.makeBuffer(
-            length: textTriInstanceBufferSize,
-            options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create vertex buffer for text") }
-        textTriVertexBuffer.label = "Text Tri Vertex Buffer"
-        
-        return textTriVertexBuffer
-    }
+    private class func buildTextBuffers(device: MTLDevice, maxGlyphs glyphBufferCapacity: Int) -> MTLBuffer {
+            let textTriInstanceBufferSize = MemoryLayout<GlyphInstanceData>.stride * glyphBufferCapacity * maxBuffersInFlight
+            guard let textTriInstanceBuffer = device.makeBuffer(
+                length: textTriInstanceBufferSize,
+                options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create instance buffer for text") }
+            textTriInstanceBuffer.label = "Text Tri Instance Buffer"
+            
+            return textTriInstanceBuffer
+        }
     
     private func updateTriBufferStates() {
         triBufferIndex = (triBufferIndex + 1) % Self.maxBuffersInFlight
@@ -200,8 +201,8 @@ class Renderer: NSObject, MTKViewDelegate {
         entityTriInstanceBufferOffset = MemoryLayout<EntityInstanceData>.stride * entityMaxInstanceCount * triBufferIndex
         entityInstancesPtr = UnsafeMutableRawPointer(entityTriInstanceBuffer.contents()).advanced(by: entityTriInstanceBufferOffset).bindMemory(to: EntityInstanceData.self, capacity: entityMaxInstanceCount)
         
-        textTriInstanceBufferOffset = MemoryLayout<TextVertex>.stride * textMaxVertexCount * triBufferIndex
-        textVertexBufferPtr = UnsafeMutableRawPointer(textTriVertexBuffer.contents()).advanced(by: textTriInstanceBufferOffset).bindMemory(to: TextVertex.self, capacity: textMaxVertexCount)
+        textTriInstanceBufferOffset = MemoryLayout<GlyphInstanceData>.stride * textMaxGlyphCount * triBufferIndex
+        textGlyphInstancesPtr = UnsafeMutableRawPointer(textTriInstanceBuffer.contents()).advanced(by: textTriInstanceBufferOffset).bindMemory(to: GlyphInstanceData.self, capacity: textMaxGlyphCount)
     }
     
     private class func buildEntityPipeline(device: MTLDevice, mtkView: MTKView) -> (MTLRenderPipelineState, MTLSamplerState) {
@@ -239,11 +240,11 @@ class Renderer: NSObject, MTKViewDelegate {
     
     private class func buildTextPipeline(device: MTLDevice, mtkView: MTKView) -> (MTLRenderPipelineState, MTLSamplerState) {
         guard let library = device.makeDefaultLibrary() else { fatalError("Unable to get default library") }
-
+        
         let pipelineDescriptor = MTLRenderPipelineDescriptor()
         pipelineDescriptor.vertexFunction = library.makeFunction(name: "vertex_text")
         pipelineDescriptor.fragmentFunction = library.makeFunction(name: "fragment_text")
-                
+        
         // Enable alpha blending
         let colorAttachment = pipelineDescriptor.colorAttachments[0]!
         colorAttachment.pixelFormat = mtkView.colorPixelFormat
@@ -254,29 +255,7 @@ class Renderer: NSObject, MTKViewDelegate {
         colorAttachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
         colorAttachment.sourceAlphaBlendFactor = .sourceAlpha
         colorAttachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        // Vertex Descriptor
-        let vertexDescriptor = MTLVertexDescriptor()
         
-        // Position
-        vertexDescriptor.attributes[TextVertAttr.position.rawValue].format = .float2
-        vertexDescriptor.attributes[TextVertAttr.position.rawValue].offset = 0
-        vertexDescriptor.attributes[TextVertAttr.position.rawValue].bufferIndex = TextBufferIndex.vertices.rawValue
-        
-        // UV
-        vertexDescriptor.attributes[TextVertAttr.UV.rawValue].format = .float2
-        vertexDescriptor.attributes[TextVertAttr.UV.rawValue].offset = MemoryLayout<TextVertex>.offset(of: \.uv)!
-        vertexDescriptor.attributes[TextVertAttr.UV.rawValue].bufferIndex = TextBufferIndex.vertices.rawValue
-        
-        // Color
-        vertexDescriptor.attributes[TextVertAttr.textColor.rawValue].format = .float4
-        vertexDescriptor.attributes[TextVertAttr.textColor.rawValue].offset = MemoryLayout<TextVertex>.offset(of: \.textColor)!
-        vertexDescriptor.attributes[TextVertAttr.textColor.rawValue].bufferIndex = TextBufferIndex.vertices.rawValue
-        
-        vertexDescriptor.layouts[0].stride = MemoryLayout<TextVertex>.stride
-        vertexDescriptor.layouts[0].stepFunction = .perVertex
-        pipelineDescriptor.vertexDescriptor = vertexDescriptor
-
         guard let textPipelineState = try? device.makeRenderPipelineState(descriptor: pipelineDescriptor) else {
             fatalError("Unable to create text pipeline state")
         }
@@ -285,7 +264,7 @@ class Renderer: NSObject, MTKViewDelegate {
         textSamplerDescriptor.minFilter = .linear
         textSamplerDescriptor.magFilter = .linear
         textSamplerDescriptor.mipFilter = .linear
-        guard let textSamplerState = device.makeSamplerState(descriptor: textSamplerDescriptor) else { fatalError("Unabled to create text sampler state") }
+        guard let textSamplerState = device.makeSamplerState(descriptor: textSamplerDescriptor) else { fatalError("Unable to create text sampler state") }
         
         return (textPipelineState, textSamplerState)
     }
@@ -400,7 +379,7 @@ class Renderer: NSObject, MTKViewDelegate {
             for index in 0..<DrawBatchType.count.rawValue { self.nextStartIndexForTypePtr[index] = 0 }
             curDrawBatchType = .none
             entityInstanceCount = 0
-            textVertexCount = 0
+            textGlyphCount = 0
 
             
             time += 1.0 / Float(view.preferredFramesPerSecond)
@@ -452,8 +431,8 @@ class Renderer: NSObject, MTKViewDelegate {
                         
                     case .text:
                         encoder.setRenderPipelineState(textPipelineState)
-                        encoder.setVertexBuffer(textTriVertexBuffer,
-                                                offset: textTriInstanceBufferOffset + (MemoryLayout<TextVertex>.stride * batch.startIndex),
+                        encoder.setVertexBuffer(textTriInstanceBuffer,
+                                                offset: textTriInstanceBufferOffset + (MemoryLayout<GlyphInstanceData>.stride * batch.startIndex),
                                                 index: TextBufferIndex.vertices.rawValue)
                         var projectionMatrix = projectionMatrix
                         encoder.setVertexBytes(&projectionMatrix, length: MemoryLayout<float4x4>.stride, index: TextBufferIndex.projectionMatrix.rawValue)
@@ -461,7 +440,10 @@ class Renderer: NSObject, MTKViewDelegate {
                         encoder.setFragmentTexture(fontTexture, index: 0)
                         encoder.setFragmentSamplerState(textSamplerState, index: 0)
                         
-                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: batch.count)
+                        encoder.drawPrimitives(type: .triangleStrip,
+                                               vertexStart: 0,
+                                               vertexCount: 4,
+                                               instanceCount: batch.count)
                     }
                 }
                 
@@ -514,8 +496,11 @@ class Renderer: NSObject, MTKViewDelegate {
         
         // Fast path: return early
         if curType == type {
+            let newEndIndex = nextStartIndex + increment
+            precondition(type == .entity ? newEndIndex <= entityMaxInstanceCount : newEndIndex <= textMaxGlyphCount,
+                         "Buffer overflow for batch type \(type)")
             drawBatchesPtr[batchIndex - 1].count += increment
-            nextStartIndexForTypePtr[type.rawValue] = nextStartIndex + increment
+            nextStartIndexForTypePtr[type.rawValue] = newEndIndex
             return nextStartIndex
         }
         
@@ -527,14 +512,17 @@ class Renderer: NSObject, MTKViewDelegate {
         if misalignment != 0 {
             nextStartIndex += alignmentCount - misalignment
         }
-        assert(type == .entity ? (nextStartIndex + increment) < entityMaxInstanceCount : true)
-        assert(type == .text ? (nextStartIndex + increment) < textMaxVertexCount : true)
+        
+        let newEndIndex = nextStartIndex + increment
+        precondition(drawBatchCount < drawBatchMaxCount, "Exceeded drawBatchMaxCount")
+        precondition(type == .entity ? newEndIndex <= entityMaxInstanceCount : newEndIndex <= textMaxGlyphCount,
+                     "Buffer overflow for batch type \(type)")
         
         curDrawBatchType = type
         drawBatchesPtr[batchIndex] = DrawBatch(type: type, startIndex: nextStartIndex, count: increment)
         drawBatchCount += 1
         
-        nextStartIndexForTypePtr[type.rawValue] = nextStartIndex + increment
+        nextStartIndexForTypePtr[type.rawValue] = newEndIndex
         return nextStartIndex
     }
     
@@ -637,58 +625,55 @@ class Renderer: NSObject, MTKViewDelegate {
     
     // MARK: - Text Mesh Building (Explicit Caller-Owned Cache)
     func makeTextMesh(for text: String) -> TextMesh {
-        var vertices: [LocalTextVertex] = []
-        let size = buildLocalVertices(for: text, into: &vertices)
-        return TextMesh(text: text, vertices: vertices, unscaledSize: size)
+        var glyphs: [LocalGlyph] = []
+        let size = buildLocalGlyphs(for: text, into: &glyphs)
+        return TextMesh(text: text, glyphs: glyphs, unscaledSize: size)
     }
-
+    
     func updateTextMesh(_ mesh: inout TextMesh, text: String) {
         guard mesh.text != text else { return }
-        mesh = TextMesh(
-            text: text,
-            vertices: mesh.vertices,
-            unscaledSize: buildLocalVertices(for: text, into: &mesh.vertices)
-        )
+        mesh.text = text
+        mesh.unscaledSize = buildLocalGlyphs(for: text, into: &mesh.glyphs)
     }
-
-    // MARK: - Text Drawing (Cached SIMD Path)
+    
+    // MARK: - Text Drawing (Cached Instanced SIMD Path)
     func drawText(_ mesh: TextMesh,
                   posX: Float, posY: Float,
                   fontSize: Float,
                   color: SIMD4<Float>) {
         guard !mesh.isEmpty else { return }
         
-        let count = mesh.vertices.count
+        let count = mesh.glyphs.count
         let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: count)
-        let origin = SIMD2<Float>(posX, posY)
-        let dst = textVertexBufferPtr.advanced(by: startIndex)
+        let origin = SIMD4<Float>(posX, posY, posX, posY)
+        let dst = textGlyphInstancesPtr.advanced(by: startIndex)
         
-        mesh.vertices.withUnsafeBufferPointer { src in
+        mesh.glyphs.withUnsafeBufferPointer { src in
             for i in 0..<count {
-                let v = src[i]
-                dst[i] = TextVertex(
-                    position: origin + v.position * fontSize,
-                    uv: v.uv,
+                let g = src[i]
+                dst[i] = GlyphInstanceData(
+                    posRect: origin + g.posRect * fontSize,
+                    uvRect: g.uvRect,
                     textColor: color
                 )
             }
         }
-        textVertexCount += count
+        textGlyphCount += count
     }
-
-    // MARK: - Text Drawing (Zero-Allocation Direct Path for Every-Frame Dynamic Text)
+    
+    // MARK: - Text Drawing (Zero-Allocation Direct Instanced Path)
     func drawText(text: String,
                   posX: Float, posY: Float,
                   fontSize: Float,
                   color: SIMD4<Float>) {
-        let maxVertices = text.unicodeScalars.count * 6
-        guard maxVertices > 0 else { return }
+        let maxGlyphs = text.unicodeScalars.count
+        guard maxGlyphs > 0 else { return }
         
         let prevBatchType = curDrawBatchType
-        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: maxVertices)
-        let dst = textVertexBufferPtr.advanced(by: startIndex)
+        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: maxGlyphs)
+        let dst = textGlyphInstancesPtr.advanced(by: startIndex)
         
-        let actualCount = writeDirectMesh(
+        let actualCount = writeDirectGlyphs(
             for: text,
             posX: posX,
             posY: posY,
@@ -698,8 +683,8 @@ class Renderer: NSObject, MTKViewDelegate {
         )
         
         // Reclaim unused buffer slots if whitespace/control characters were skipped
-        if actualCount < maxVertices {
-            let unused = maxVertices - actualCount
+        if actualCount < maxGlyphs {
+            let unused = maxGlyphs - actualCount
             nextStartIndexForTypePtr[DrawBatchType.text.rawValue] -= unused
             
             if actualCount == 0 && prevBatchType != .text {
@@ -710,13 +695,13 @@ class Renderer: NSObject, MTKViewDelegate {
             }
         }
         
-        textVertexCount += actualCount
+        textGlyphCount += actualCount
     }
     
-    private func buildLocalVertices(for text: String, into vertices: inout [LocalTextVertex]) -> SIMD2<Float> {
-        vertices.removeAll(keepingCapacity: true)
+    private func buildLocalGlyphs(for text: String, into glyphs: inout [LocalGlyph]) -> SIMD2<Float> {
+        glyphs.removeAll(keepingCapacity: true)
         guard !text.isEmpty else { return .zero }
-        vertices.reserveCapacity(text.unicodeScalars.count * 6)
+        glyphs.reserveCapacity(text.unicodeScalars.count)
         
         let atlasWidth = Float(fontAtlas.atlas.width)
         let atlasHeight = Float(fontAtlas.atlas.height)
@@ -769,15 +754,10 @@ class Renderer: NSObject, MTKViewDelegate {
                 let v0 = Float(atlasHeight - Float(atlas.top)) / atlasHeight
                 let v1 = Float(atlasHeight - Float(atlas.bottom)) / atlasHeight
                 
-                let topLeft     = LocalTextVertex(position: [x0, y1], uv: [u0, v0])
-                let topRight    = LocalTextVertex(position: [x1, y1], uv: [u1, v0])
-                let bottomLeft  = LocalTextVertex(position: [x0, y0], uv: [u0, v1])
-                let bottomRight = LocalTextVertex(position: [x1, y0], uv: [u1, v1])
-                
-                vertices.append(contentsOf: [
-                    bottomLeft, bottomRight, topRight,
-                    bottomLeft, topRight, topLeft
-                ])
+                glyphs.append(LocalGlyph(
+                    posRect: SIMD4<Float>(x0, y0, x1, y1),
+                    uvRect: SIMD4<Float>(u0, v0, u1, v1)
+                ))
             } else {
                 maxXInLine = max(maxXInLine, cursorX + Float(glyph.advance) * invEmSize)
             }
@@ -788,12 +768,12 @@ class Renderer: NSObject, MTKViewDelegate {
         
         return SIMD2<Float>(max(maxLineWidth, maxXInLine), Float(lineCount) * lineHeight)
     }
-
-    private func writeDirectMesh(for text: String,
-                                 posX: Float, posY: Float,
-                                 fontSize: Float,
-                                 color: SIMD4<Float>,
-                                 destPtr: UnsafeMutablePointer<TextVertex>) -> Int {
+    
+    private func writeDirectGlyphs(for text: String,
+                                   posX: Float, posY: Float,
+                                   fontSize: Float,
+                                   color: SIMD4<Float>,
+                                   destPtr: UnsafeMutablePointer<GlyphInstanceData>) -> Int {
         let atlasWidth = Float(fontAtlas.atlas.width)
         let atlasHeight = Float(fontAtlas.atlas.height)
         let scale = fontSize / Float(fontAtlas.metrics.emSize)
@@ -803,7 +783,7 @@ class Renderer: NSObject, MTKViewDelegate {
         var cursorX = posX
         var cursorY = posY - ascender
         var previousChar: UInt32 = 0
-        var vertexIndex = 0
+        var glyphIndex = 0
         
         for char in text.unicodeScalars {
             if char == "\n" {
@@ -837,25 +817,19 @@ class Renderer: NSObject, MTKViewDelegate {
                 let v0 = Float(atlasHeight - Float(atlas.top)) / atlasHeight
                 let v1 = Float(atlasHeight - Float(atlas.bottom)) / atlasHeight
                 
-                let topLeft     = TextVertex(position: [x0, y1], uv: [u0, v0], textColor: color)
-                let topRight    = TextVertex(position: [x1, y1], uv: [u1, v0], textColor: color)
-                let bottomLeft  = TextVertex(position: [x0, y0], uv: [u0, v1], textColor: color)
-                let bottomRight = TextVertex(position: [x1, y0], uv: [u1, v1], textColor: color)
-                
-                destPtr[vertexIndex]     = bottomLeft
-                destPtr[vertexIndex + 1] = bottomRight
-                destPtr[vertexIndex + 2] = topRight
-                destPtr[vertexIndex + 3] = bottomLeft
-                destPtr[vertexIndex + 4] = topRight
-                destPtr[vertexIndex + 5] = topLeft
-                vertexIndex += 6
+                destPtr[glyphIndex] = GlyphInstanceData(
+                    posRect: SIMD4<Float>(x0, y0, x1, y1),
+                    uvRect: SIMD4<Float>(u0, v0, u1, v1),
+                    textColor: color
+                )
+                glyphIndex += 1
             }
             
             cursorX += Float(glyph.advance) * scale
             previousChar = unicode
         }
         
-        return vertexIndex
+        return glyphIndex
     }
 }
 
@@ -913,17 +887,17 @@ extension float4x4 {
 }
 
 // MARK: - Text Structs
-struct LocalTextVertex {
-    var position: SIMD2<Float>
-    var uv: SIMD2<Float>
+struct LocalGlyph {
+    var posRect: SIMD4<Float> // x0, y0, x1, y1 (normalized by emSize)
+    var uvRect: SIMD4<Float>  // u0, v0, u1, v1
 }
 
 struct TextMesh {
-    private(set) var text: String
-    fileprivate var vertices: [LocalTextVertex]
-    private(set) var unscaledSize: SIMD2<Float>
+    fileprivate(set) var text: String
+    fileprivate var glyphs: [LocalGlyph]
+    fileprivate(set) var unscaledSize: SIMD2<Float>
     
-    var isEmpty: Bool { vertices.isEmpty }
+    var isEmpty: Bool { glyphs.isEmpty }
     
     func measureBounds(fontSize: Float) -> (width: Float, height: Float) {
         return (unscaledSize.x * fontSize, unscaledSize.y * fontSize)

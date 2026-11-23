@@ -12,9 +12,9 @@ struct RendererTester {
 //        testDrawEntitiesStressTest(renderer: renderer)
 //        testDrawEntitiesShapes(renderer: renderer)
 //        testDrawSprites(renderer: renderer)
-//        testDrawTextWithBounds(renderer: renderer)
+        testDrawTextWithBounds(renderer: renderer)
 //        testDrawAnimations(renderer: renderer)
-        testDrawTextHeavy(renderer: renderer)
+//        testDrawTextHeavy(renderer: renderer)
     }
     
     private static func testDrawAnimations(renderer: Renderer) {
@@ -202,13 +202,15 @@ struct RendererTester {
             )
         }
 
-        // 4. Draw static top-left label
+        // 4. Draw static bottom-right label
         if let greetingMesh = testDrawTextWithBounds_greetingTextMesh {
+            let fontSize: Float = 48
+            let textBounds = greetingMesh.measureBounds(fontSize: fontSize)
             renderer.drawText(
                 greetingMesh,
-                posX: Float(20.0 - renderer.screenSize.width * 0.5),
-                posY: Float(-20.0 + renderer.screenSize.height * 0.5),
-                fontSize: 48,
+                posX: Float(renderer.screenSize.width / 2.0) - textBounds.width,
+                posY: Float(-renderer.screenSize.height / 2.0) + textBounds.height,
+                fontSize: fontSize,
                 color: [0.3, 0.2, 0.7, 1.0]
             )
         }
