@@ -1,6 +1,5 @@
 //
 //  Renderer.swift
-//  Metal_Primitive_Playground
 //
 //  Created by Rayner Tan on 25/7/25.
 //
@@ -8,47 +7,33 @@
 import MetalKit
 
 // MARK: - Pipeline Structs
-struct AtlasVertex {
-    var position: SIMD2<Float>
-    var uv: SIMD2<Float>
-}
-
-struct AtlasInstanceData {
-    var transform: simd_float4x4
-    var color: SIMD4<Float>
-    var uvMin: SIMD2<Float>
-    var uvMax: SIMD2<Float>
-    var __padding: (UInt32, UInt32, UInt32, UInt32,
-                    UInt32, UInt32, UInt32, UInt32) = (
-                        0,0,0,0,
-                        0,0,0,0)
-}
-
 struct AtlasUVRect {
     var minUV: SIMD2<Float> // bottom-left
     var maxUV: SIMD2<Float> // top-right
 }
 
-struct PrimitiveVertex {
+struct EntityVertex {
     var position: SIMD2<Float>
 }
 
-struct PrimitiveUniforms {
+struct EntityUniforms {
     var projectionMatrix: float4x4
 }
 
-struct PrimitiveInstanceData {
-    var transform: simd_float4x4
-    var color: SIMD4<Float>
-    var shapeType: Int
-    var sdfParams: SIMD4<Float>
-    var __padding: (UInt32, UInt32, UInt32, UInt32) = (0,0,0,0)
+struct EntityInstanceData {
+    var transform: simd_float4x4  // 64 bytes
+    var color: SIMD4<Float>       // 16 bytes
+    var atlasUVs: SIMD4<Float>    // 16 bytes (x: minU, y: minV, z: maxU, w: maxV)
+    var sdfParams: SIMD4<Float>   // 16 bytes
+    var shapeType: UInt32         // 4  bytes
+    var __padding: (UInt32, UInt32, UInt32) = (0,0,0) // 12 bytes
 }
 
-struct TextVertex {
-    var position: SIMD2<Float>
-    var uv: SIMD2<Float>
-    var textColor: SIMD4<Float>
+struct GlyphInstanceData {
+    var posRect: SIMD4<Float>            // 16 bytes (x0, y0, x1, y1)
+    var uvRect: SIMD4<Float>             // 16 bytes (u0, v0, u1, v1)
+    var textColor: SIMD4<Float>          // 16 bytes (r, g, b, a)
+    var __padding: SIMD4<UInt32> = .zero // 16 bytes -> 64 bytes total
 }
 
 struct TextFragmentUniforms {
@@ -59,7 +44,7 @@ struct TextFragmentUniforms {
 // MARK: - Renderer Class
 class Renderer: NSObject, MTKViewDelegate {
     private var projectionMatrix = matrix_identity_float4x4
-    private var screenSize: CGSize = .zero
+    private(set) var screenSize: CGSize = .zero
     
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -75,45 +60,29 @@ class Renderer: NSObject, MTKViewDelegate {
     var onFramePresented: ((Double) -> Void)?
 
     
-    // MARK: - ATLAS PIPELINE VARS
-    private var atlasPipelineState: MTLRenderPipelineState
-    private var atlasVertexBuffer: MTLBuffer
-    private var atlasTriInstanceBuffer: MTLBuffer
-    private var atlasTriInstanceBufferOffset = 0
-    private var atlasInstancesPtr: UnsafeMutablePointer<AtlasInstanceData>
-    private let atlasMaxInstanceCount = 50000
-    private var atlasInstanceCount = 0
-    
-    private let atlasSquareVertices: [AtlasVertex] = [
-        AtlasVertex(position: [-0.5, -0.5], uv: [0, 1]),
-        AtlasVertex(position: [ 0.5, -0.5], uv: [1, 1]),
-        AtlasVertex(position: [-0.5,  0.5], uv: [0, 0]),
-        AtlasVertex(position: [ 0.5,  0.5], uv: [1, 0]),
-    ]
-    
     // TODO: Use Arguement buffers to pass multiple texture atlasses?
-    private var mainAtlasTexture: MTLTexture!
+    private let mainAtlasTexture: MTLTexture
     private var mainAtlasUVRects: [String: AtlasUVRect] = [:]
     private let atlasSamplerState: MTLSamplerState
     
     
-    // MARK: - PRIMITIVE PIPELINE VARs
-    private var primitivePipelineState: MTLRenderPipelineState
-    private var primitiveVertexBuffer: MTLBuffer
-    private var primitiveTriInstanceBuffer: MTLBuffer
-    private var primitiveTriInstanceBufferOffset = 0
-    private var primitiveInstancesPtr: UnsafeMutablePointer<PrimitiveInstanceData>
-    private let primitiveMaxInstanceCount = 50000
-    private var primitiveInstanceCount = 0
+    // MARK: - ENTITY PIPELINE VARs
+    private var entityPipelineState: MTLRenderPipelineState
+    private var entityVertexBuffer: MTLBuffer
+    private var entityTriInstanceBuffer: MTLBuffer
+    private var entityTriInstanceBufferOffset = 0
+    private var entityInstancesPtr: UnsafeMutablePointer<EntityInstanceData>
+    private let entityMaxInstanceCount = 50000
+    private var entityInstanceCount = 0
     
-    private let primitiveSquareVertices: [PrimitiveVertex] = [
-        PrimitiveVertex(position: [-0.5, -0.5]),
-        PrimitiveVertex(position: [0.5, -0.5]),
-        PrimitiveVertex(position: [-0.5, 0.5]),
-        PrimitiveVertex(position: [0.5, 0.5])
+    private let entityBaseSquareVertices: [EntityVertex] = [
+        EntityVertex(position: [-0.5, -0.5]),
+        EntityVertex(position: [0.5, -0.5]),
+        EntityVertex(position: [-0.5, 0.5]),
+        EntityVertex(position: [0.5, 0.5])
     ]
     
-    private var primitiveUniforms = PrimitiveUniforms(projectionMatrix: matrix_identity_float4x4)
+    private var entityUniforms = EntityUniforms(projectionMatrix: matrix_identity_float4x4)
     
     
     // MARK: - TEXT PIPELINE VARS
@@ -124,20 +93,19 @@ class Renderer: NSObject, MTKViewDelegate {
     
     private let textPipelineState: MTLRenderPipelineState
     private let textSamplerState: MTLSamplerState
-    private var textTriVertexBuffer: MTLBuffer!
-    private let textMaxVertexCount: Int = 4096 * 6
+    private let textTriInstanceBuffer: MTLBuffer
+    private let textMaxGlyphCount: Int = 131072
     private var textTriInstanceBufferOffset = 0
-    private var textVertexBufferPtr: UnsafeMutablePointer<TextVertex>
-    private var textVertexCount = 0
+    private var textGlyphInstancesPtr: UnsafeMutablePointer<GlyphInstanceData>
+    private var textGlyphCount = 0
     
     
     // MARK: - Draw Command Batching
     enum DrawBatchType: Int {
         case none = 0
-        case atlas = 1
-        case primitive = 2
-        case text = 3
-        case count = 4
+        case entity = 1
+        case text = 2
+        case count = 3
     }
     struct DrawBatch {
         var type: DrawBatchType
@@ -155,14 +123,14 @@ class Renderer: NSObject, MTKViewDelegate {
     
     
     // MARK: - GAME RELATED
-    var time: Float = 0
+    private var lastFrameTimestamp: CFTimeInterval = 0
+    private(set) var time: Float = 0
     
     // MARK: - INIT
     init?(mtkView: MTKView) {
         // TODO: Figure out how to assert the padding and stride of the shader structs too!
-        assert(MemoryLayout<AtlasInstanceData>.stride == 128);
-        assert(MemoryLayout<PrimitiveInstanceData>.stride == 128);
-        assert(MemoryLayout<TextVertex>.stride == 32);
+        assert(MemoryLayout<EntityInstanceData>.stride == 128);
+        assert(MemoryLayout<GlyphInstanceData>.stride == 64);
         
         self.inFlightSemaphore = DispatchSemaphore(value: Self.maxBuffersInFlight)
         
@@ -171,107 +139,94 @@ class Renderer: NSObject, MTKViewDelegate {
         self.nextStartIndexForTypePtr.initialize(repeating: 0, count: DrawBatchType.count.rawValue)
         self.strideSizesPtr = .allocate(capacity: DrawBatchType.count.rawValue)
         self.strideSizesPtr.initialize(repeating: 0, count: DrawBatchType.count.rawValue)
-        self.strideSizesPtr[DrawBatchType.atlas.rawValue] = MemoryLayout<AtlasInstanceData>.stride
-        self.strideSizesPtr[DrawBatchType.primitive.rawValue] = MemoryLayout<PrimitiveInstanceData>.stride
-        self.strideSizesPtr[DrawBatchType.text.rawValue] = MemoryLayout<TextVertex>.stride
+        self.strideSizesPtr[DrawBatchType.entity.rawValue] = MemoryLayout<EntityInstanceData>.stride
+        self.strideSizesPtr[DrawBatchType.text.rawValue] = MemoryLayout<GlyphInstanceData>.stride
 
         guard let device = mtkView.device else { fatalError("Unable to obtain MTLDevice from MTKView") }
         self.device = device
         guard let cmdQueue = device.makeCommandQueue() else { fatalError("Unable to obtain MTLCommandQueue from MTLDevice") }
         self.commandQueue = cmdQueue
         
-        // Build Atlas Buffers
-        (self.atlasVertexBuffer, self.atlasTriInstanceBuffer) = Self.buildAtlasBuffers(device: device, vertices: atlasSquareVertices, maxCount: atlasMaxInstanceCount)
-        self.atlasInstancesPtr = UnsafeMutableRawPointer(atlasTriInstanceBuffer.contents()).bindMemory(to: AtlasInstanceData.self, capacity: atlasMaxInstanceCount)
-
-        // Build Primitive Buffers
-        (self.primitiveVertexBuffer, self.primitiveTriInstanceBuffer) = Self.buildPrimitiveBuffers(device: device, vertices: primitiveSquareVertices, maxCount: primitiveMaxInstanceCount)
-        self.primitiveInstancesPtr = UnsafeMutableRawPointer(primitiveTriInstanceBuffer.contents()).bindMemory(to: PrimitiveInstanceData.self, capacity: primitiveMaxInstanceCount)
+        // Build Entity Buffers
+        (self.entityVertexBuffer, self.entityTriInstanceBuffer) = Self.buildEntityBuffers(device: device, vertices: entityBaseSquareVertices, maxCount: entityMaxInstanceCount)
+        self.entityInstancesPtr = UnsafeMutableRawPointer(entityTriInstanceBuffer.contents()).bindMemory(to: EntityInstanceData.self, capacity: entityMaxInstanceCount)
         
         // Build Text Buffers
-        self.textTriVertexBuffer = Self.buildTextBuffers(device: device, maxSize:   textMaxVertexCount)
-        self.textVertexBufferPtr = UnsafeMutableRawPointer(textTriVertexBuffer.contents()).bindMemory(to: TextVertex.self, capacity: textMaxVertexCount)
+        self.textTriInstanceBuffer = Self.buildTextBuffers(device: device, maxGlyphs: textMaxGlyphCount)
+        self.textGlyphInstancesPtr = UnsafeMutableRawPointer(textTriInstanceBuffer.contents()).bindMemory(to: GlyphInstanceData.self, capacity: textMaxGlyphCount)
 
         // Build Pipelines & Descriptors & Misc
-        (self.atlasPipelineState, self.atlasSamplerState) = Self.buildAtlasPipeline(device: device, mtkView: mtkView)
-        self.primitivePipelineState = Self.buildPrimitivePipeline(device: device, mtkView: mtkView)
+        (self.entityPipelineState, self.atlasSamplerState) = Self.buildEntityPipeline(device: device, mtkView: mtkView)
         (self.textPipelineState, self.textSamplerState) = Self.buildTextPipeline(device: device, mtkView: mtkView)
         
         // Load Textures & Fonts
         self.mainAtlasTexture = Renderer.loadTexture(device: device, name: "main_atlas")
-        self.mainAtlasUVRects = Renderer.loadAtlasUV(named: "main_atlas", textureWidth: 2048, textureHeight: 2048)
+        self.mainAtlasUVRects = Renderer.loadAtlasUV(named: "main_atlas")
         let fontName = "roboto"
         (self.fontAtlas, self.fontTexture) = Self.loadFontAtlas(device: device, fontName: fontName)
         (self.fontGlyphs, self.fontKerning) = Self.preprocessFontData(fontAtlas: fontAtlas)
 
         
         super.init()
+        
+        if mtkView.drawableSize.width > 0 && mtkView.drawableSize.height > 0 {
+            self.mtkView(mtkView, drawableSizeWillChange: mtkView.drawableSize)
+        }
     }
     
-    private class func buildAtlasBuffers(device: MTLDevice, vertices atlasSquareVertices: [AtlasVertex], maxCount atlasMaxInstanceCount: Int) -> (MTLBuffer, MTLBuffer) {
-        guard let atlasVertexBuffer = device.makeBuffer(
-            bytes: atlasSquareVertices,
-            length: atlasSquareVertices.count * MemoryLayout<AtlasVertex>.stride,
-            options: []) else { fatalError("Unable to create vertex buffer for atlas") }
-        atlasVertexBuffer.label = "Atlas Square Vertex Buffer"
-        
-        let atlasTriInstanceBufferSize = MemoryLayout<AtlasInstanceData>.stride * atlasMaxInstanceCount * maxBuffersInFlight
-        guard let atlasTriInstanceBuffer = device.makeBuffer(
-            length: atlasTriInstanceBufferSize,
-            options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create tri instance buffer for atlas") }
-        atlasTriInstanceBuffer.label = "Atlas Tri Instance Buffer"
-        
-        return (atlasVertexBuffer, atlasTriInstanceBuffer)
+    deinit {
+        drawBatchesPtr.deallocate()
+        nextStartIndexForTypePtr.deallocate()
+        strideSizesPtr.deallocate()
     }
     
-    private class func buildPrimitiveBuffers(device: MTLDevice, vertices primitiveSquareVertices: [PrimitiveVertex], maxCount primitiveMaxInstanceCount: Int) -> (MTLBuffer, MTLBuffer) {
-        guard let primitiveVertexBuffer = device.makeBuffer(
-            bytes: primitiveSquareVertices,
-            length: primitiveSquareVertices.count * MemoryLayout<PrimitiveVertex>.stride,
-            options: []) else { fatalError("Unable to create vertex buffer for primitives") }
-        primitiveVertexBuffer.label = "Primitive Square Vertex Buffer"
+    private class func buildEntityBuffers(device: MTLDevice, vertices entityBaseSquareVertices: [EntityVertex], maxCount entityMaxInstanceCount: Int) -> (MTLBuffer, MTLBuffer) {
+        guard let entityVertexBuffer = device.makeBuffer(
+            bytes: entityBaseSquareVertices,
+            length: entityBaseSquareVertices.count * MemoryLayout<EntityVertex>.stride,
+            options: []) else { fatalError("Unable to create vertex buffer for entities") }
+        entityVertexBuffer.label = "Entity Square Vertex Buffer"
         
-        let primitiveTriInstanceBufferSize = MemoryLayout<PrimitiveInstanceData>.stride * primitiveMaxInstanceCount * maxBuffersInFlight
-        guard let primitiveTriInstanceBuffer = device.makeBuffer(
-            length: primitiveTriInstanceBufferSize,
-            options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create tri instance buffer for primitives") }
-        primitiveTriInstanceBuffer.label = "Primitive Tri Instance Buffer"
+        let entityTriInstanceBufferSize = MemoryLayout<EntityInstanceData>.stride * entityMaxInstanceCount * maxBuffersInFlight
+        guard let entityTriInstanceBuffer = device.makeBuffer(
+            length: entityTriInstanceBufferSize,
+            options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create tri instance buffer for entities") }
+        entityTriInstanceBuffer.label = "Entity Tri Instance Buffer"
         
-        return (primitiveVertexBuffer, primitiveTriInstanceBuffer)
+        return (entityVertexBuffer, entityTriInstanceBuffer)
     }
     
-    private class func buildTextBuffers(device: MTLDevice, maxSize vertexBufferCapacity: Int) -> (MTLBuffer) {
-        let textTriInstanceBufferSize = MemoryLayout<TextVertex>.stride * vertexBufferCapacity * maxBuffersInFlight
-        guard let textTriVertexBuffer = device.makeBuffer(
-            length: textTriInstanceBufferSize,
-            options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create vertex buffer for text") }
-        textTriVertexBuffer.label = "Text Tri Vertex Buffer"
-        
-        return textTriVertexBuffer
-    }
+    private class func buildTextBuffers(device: MTLDevice, maxGlyphs glyphBufferCapacity: Int) -> MTLBuffer {
+            let textTriInstanceBufferSize = MemoryLayout<GlyphInstanceData>.stride * glyphBufferCapacity * maxBuffersInFlight
+            guard let textTriInstanceBuffer = device.makeBuffer(
+                length: textTriInstanceBufferSize,
+                options: [MTLResourceOptions.storageModeShared]) else { fatalError("Unable to create instance buffer for text") }
+            textTriInstanceBuffer.label = "Text Tri Instance Buffer"
+            
+            return textTriInstanceBuffer
+        }
     
     private func updateTriBufferStates() {
         triBufferIndex = (triBufferIndex + 1) % Self.maxBuffersInFlight
         
-        atlasTriInstanceBufferOffset = MemoryLayout<AtlasInstanceData>.stride * atlasMaxInstanceCount * triBufferIndex
-        atlasInstancesPtr = UnsafeMutableRawPointer(atlasTriInstanceBuffer.contents()).advanced(by: atlasTriInstanceBufferOffset).bindMemory(to: AtlasInstanceData.self, capacity: atlasMaxInstanceCount)
+        entityTriInstanceBufferOffset = MemoryLayout<EntityInstanceData>.stride * entityMaxInstanceCount * triBufferIndex
+        entityInstancesPtr = UnsafeMutableRawPointer(entityTriInstanceBuffer.contents()).advanced(by: entityTriInstanceBufferOffset).bindMemory(to: EntityInstanceData.self, capacity: entityMaxInstanceCount)
         
-        primitiveTriInstanceBufferOffset = MemoryLayout<PrimitiveInstanceData>.stride * primitiveMaxInstanceCount * triBufferIndex
-        primitiveInstancesPtr = UnsafeMutableRawPointer(primitiveTriInstanceBuffer.contents()).advanced(by: primitiveTriInstanceBufferOffset).bindMemory(to: PrimitiveInstanceData.self, capacity: primitiveMaxInstanceCount)
-        
-        textTriInstanceBufferOffset = MemoryLayout<TextVertex>.stride * textMaxVertexCount * triBufferIndex
-        textVertexBufferPtr = UnsafeMutableRawPointer(textTriVertexBuffer.contents()).advanced(by: textTriInstanceBufferOffset).bindMemory(to: TextVertex.self, capacity: textMaxVertexCount)
+        textTriInstanceBufferOffset = MemoryLayout<GlyphInstanceData>.stride * textMaxGlyphCount * triBufferIndex
+        textGlyphInstancesPtr = UnsafeMutableRawPointer(textTriInstanceBuffer.contents()).advanced(by: textTriInstanceBufferOffset).bindMemory(to: GlyphInstanceData.self, capacity: textMaxGlyphCount)
     }
     
-    private class func buildAtlasPipeline(device: MTLDevice, mtkView: MTKView) -> (MTLRenderPipelineState, MTLSamplerState) {
-        guard let library = device.makeDefaultLibrary() else { fatalError("Unable to get default library") }
+    private class func buildEntityPipeline(device: MTLDevice, mtkView: MTKView) -> (MTLRenderPipelineState, MTLSamplerState) {
+        guard let library = device.makeDefaultLibrary() else {
+            fatalError("Unable to get default library")
+        }
         
-        let pipelineDescriptor = MTLRenderPipelineDescriptor()
-        pipelineDescriptor.vertexFunction = library.makeFunction(name: "vertex_atlas")
-        pipelineDescriptor.fragmentFunction = library.makeFunction(name: "fragment_atlas")
+        let entityPipelineDescriptor = MTLRenderPipelineDescriptor()
+        entityPipelineDescriptor.vertexFunction = library.makeFunction(name: "vertex_entity")
+        entityPipelineDescriptor.fragmentFunction = library.makeFunction(name: "fragment_entity")
         
         // Enable alpha blending
-        let colorAttachment = pipelineDescriptor.colorAttachments[0]!
+        let colorAttachment = entityPipelineDescriptor.colorAttachments[0]!
         colorAttachment.pixelFormat = mtkView.colorPixelFormat
         colorAttachment.isBlendingEnabled = true
         colorAttachment.rgbBlendOperation = .add
@@ -281,27 +236,8 @@ class Renderer: NSObject, MTKViewDelegate {
         colorAttachment.sourceAlphaBlendFactor = .sourceAlpha
         colorAttachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         
-        // Vertex Descriptor
-        let vertexDescriptor = MTLVertexDescriptor()
-        
-        // Position
-        vertexDescriptor.attributes[AtlasVertAttr.position.rawValue].format = .float2
-        vertexDescriptor.attributes[AtlasVertAttr.position.rawValue].offset = 0
-        vertexDescriptor.attributes[AtlasVertAttr.position.rawValue].bufferIndex = BufferIndex.vertices.rawValue
-        
-        // UV
-        vertexDescriptor.attributes[AtlasVertAttr.UV.rawValue].format = .float2
-        vertexDescriptor.attributes[AtlasVertAttr.UV.rawValue].offset = MemoryLayout<AtlasVertex>.offset(of: \.uv)!
-        vertexDescriptor.attributes[AtlasVertAttr.UV.rawValue].bufferIndex = BufferIndex.vertices.rawValue
-        
-        vertexDescriptor.layouts[0].stride = MemoryLayout<AtlasVertex>.stride
-        vertexDescriptor.layouts[0].stepFunction = .perVertex
-        pipelineDescriptor.vertexDescriptor = vertexDescriptor
-        
-        
-        
-        guard let atlasPipelineState = try? device.makeRenderPipelineState(descriptor: pipelineDescriptor) else {
-            fatalError("Unable to create atlas pipeline state")
+        guard let entityPipelineState = try? device.makeRenderPipelineState(descriptor: entityPipelineDescriptor) else {
+            fatalError("Unable to create entity pipeline state")
         }
         
         let atlasSamplerDescriptor = MTLSamplerDescriptor()
@@ -309,43 +245,17 @@ class Renderer: NSObject, MTKViewDelegate {
         atlasSamplerDescriptor.magFilter = .nearest // NOTE: linear can cause some bleeding from neighbouring edges in atlas.
         atlasSamplerDescriptor.mipFilter = .linear
         guard let atlasSamplerState = device.makeSamplerState(descriptor: atlasSamplerDescriptor) else { fatalError("Unable to create atlas sampler state") }
-
-        return (atlasPipelineState, atlasSamplerState)
-    }
-    
-    private class func buildPrimitivePipeline(device: MTLDevice, mtkView: MTKView) -> MTLRenderPipelineState {
-        guard let library = device.makeDefaultLibrary() else {
-            fatalError("Unable to get default library")
-        }
         
-        let primitivePipelineDescriptor = MTLRenderPipelineDescriptor()
-        primitivePipelineDescriptor.vertexFunction = library.makeFunction(name: "vertex_primitive")
-        primitivePipelineDescriptor.fragmentFunction = library.makeFunction(name: "fragment_primitive")
-        
-        // Enable alpha blending
-        let colorAttachment = primitivePipelineDescriptor.colorAttachments[0]!
-        colorAttachment.pixelFormat = mtkView.colorPixelFormat
-        colorAttachment.isBlendingEnabled = true
-        colorAttachment.rgbBlendOperation = .add
-        colorAttachment.alphaBlendOperation = .add
-        colorAttachment.sourceRGBBlendFactor = .sourceAlpha
-        colorAttachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        colorAttachment.sourceAlphaBlendFactor = .sourceAlpha
-        colorAttachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        
-        guard let primitivePipelineState = try? device.makeRenderPipelineState(descriptor: primitivePipelineDescriptor) else {
-            fatalError("Unable to create primitive pipeline state")
-        }
-        return primitivePipelineState
+        return (entityPipelineState, atlasSamplerState)
     }
     
     private class func buildTextPipeline(device: MTLDevice, mtkView: MTKView) -> (MTLRenderPipelineState, MTLSamplerState) {
         guard let library = device.makeDefaultLibrary() else { fatalError("Unable to get default library") }
-
+        
         let pipelineDescriptor = MTLRenderPipelineDescriptor()
         pipelineDescriptor.vertexFunction = library.makeFunction(name: "vertex_text")
         pipelineDescriptor.fragmentFunction = library.makeFunction(name: "fragment_text")
-                
+        
         // Enable alpha blending
         let colorAttachment = pipelineDescriptor.colorAttachments[0]!
         colorAttachment.pixelFormat = mtkView.colorPixelFormat
@@ -356,29 +266,7 @@ class Renderer: NSObject, MTKViewDelegate {
         colorAttachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
         colorAttachment.sourceAlphaBlendFactor = .sourceAlpha
         colorAttachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        // Vertex Descriptor
-        let vertexDescriptor = MTLVertexDescriptor()
         
-        // Position
-        vertexDescriptor.attributes[TextVertAttr.position.rawValue].format = .float2
-        vertexDescriptor.attributes[TextVertAttr.position.rawValue].offset = 0
-        vertexDescriptor.attributes[TextVertAttr.position.rawValue].bufferIndex = TextBufferIndex.vertices.rawValue
-        
-        // UV
-        vertexDescriptor.attributes[TextVertAttr.UV.rawValue].format = .float2
-        vertexDescriptor.attributes[TextVertAttr.UV.rawValue].offset = MemoryLayout<TextVertex>.offset(of: \.uv)!
-        vertexDescriptor.attributes[TextVertAttr.UV.rawValue].bufferIndex = TextBufferIndex.vertices.rawValue
-        
-        // Color
-        vertexDescriptor.attributes[TextVertAttr.textColor.rawValue].format = .float4
-        vertexDescriptor.attributes[TextVertAttr.textColor.rawValue].offset = MemoryLayout<TextVertex>.offset(of: \.textColor)!
-        vertexDescriptor.attributes[TextVertAttr.textColor.rawValue].bufferIndex = TextBufferIndex.vertices.rawValue
-        
-        vertexDescriptor.layouts[0].stride = MemoryLayout<TextVertex>.stride
-        vertexDescriptor.layouts[0].stepFunction = .perVertex
-        pipelineDescriptor.vertexDescriptor = vertexDescriptor
-
         guard let textPipelineState = try? device.makeRenderPipelineState(descriptor: pipelineDescriptor) else {
             fatalError("Unable to create text pipeline state")
         }
@@ -387,7 +275,7 @@ class Renderer: NSObject, MTKViewDelegate {
         textSamplerDescriptor.minFilter = .linear
         textSamplerDescriptor.magFilter = .linear
         textSamplerDescriptor.mipFilter = .linear
-        guard let textSamplerState = device.makeSamplerState(descriptor: textSamplerDescriptor) else { fatalError("Unabled to create text sampler state") }
+        guard let textSamplerState = device.makeSamplerState(descriptor: textSamplerDescriptor) else { fatalError("Unable to create text sampler state") }
         
         return (textPipelineState, textSamplerState)
     }
@@ -404,13 +292,25 @@ class Renderer: NSObject, MTKViewDelegate {
         }
     }
     
-    private class func loadAtlasUV(named filename: String, textureWidth: Float, textureHeight: Float) -> [String: AtlasUVRect] {
+    private class func loadAtlasUV(named filename: String) -> [String: AtlasUVRect] {
         guard let url = Bundle.main.url(forResource: filename, withExtension: "txt") else {
             fatalError("Atlas file not found.")
         }
         
         let contents = try! String(contentsOf: url, encoding: .utf8)
-        let lines = contents.split(separator: "\n").dropFirst() // skip the count
+        let allLines = contents.split(whereSeparator: { $0.isNewline })
+        let textureSize: Float
+        
+        if let firstLine = allLines.first {
+            let headerParts = firstLine.split(separator: " ")
+            assert(headerParts.count == 2, "The atlas metadata file format is incorrect. Expected only 2 fields on first line.")
+            let spriteCount = Int(headerParts[0]) ?? 0
+            assert(allLines.count == spriteCount + 1, "The number of sprite entries in the atlas metadata file does not match the number of lines in the atlas metadata.")
+            textureSize = Float(headerParts[1]) ?? 0.0
+        } else { textureSize = 0.0 }
+
+        // Drop the first line so the rest of the code works as usual
+        let lines = allLines.dropFirst()
         
         var atlasUV = [String: AtlasUVRect]()
         
@@ -424,8 +324,8 @@ class Renderer: NSObject, MTKViewDelegate {
             let w = Float(parts[3])!
             let h = Float(parts[4])!
             
-            let minUV = SIMD2<Float>(x / textureWidth, y / textureHeight)
-            let maxUV = SIMD2<Float>((x + w) / textureWidth, (y + h) / textureHeight)
+            let minUV = SIMD2<Float>(x / textureSize, y / textureSize)
+            let maxUV = SIMD2<Float>((x + w) / textureSize, (y + h) / textureSize)
             
             atlasUV[name] = AtlasUVRect(minUV: minUV, maxUV: maxUV)
         }
@@ -472,169 +372,7 @@ class Renderer: NSObject, MTKViewDelegate {
         return (glyphs, kerning)
     }
     
-    private func testDrawSprites() {
-        // For test: oscillate count between 0 and testMaxCount
-        let testMaxCount: Float = 100
-        let testCount = min(Int((sin(time * 2.0) + 1.0) / 2.0 * testMaxCount), atlasMaxInstanceCount - 1)
-        
-        var color = SIMD4<Float>.zero
-        for i in 0..<testCount {
-            let angle = time + Float(i) * (2 * .pi / Float(testCount))
-            let radius: Float = Float(screenSize.width) / 3.0
-            color.x = 0.5 + 0.5 * sin(angle)
-            color.y = 0.5 + 0.5 * cos(angle)
-            color.z = 0.5 + 0.5 * sin(angle * 0.5)
-            color.w = 1.0
-            
-            drawSprite(
-                spriteName: "Circle_White",
-                x: cos(angle) * radius,
-                y: sin(angle) * radius,
-                width: 100.0 + 100.0 * sin(angle),
-                height: 100.0 + 100.0 * sin(angle),
-                color: color,
-                rotationRadians: angle * 2)
-        }
-        
-        { // Test anything static here, adds to last instance count
-            let spriteName = "player_1"
-            drawSprite(spriteName: spriteName, x: 100, y: 100, width: 256, height: 256, color: SIMD4<Float>.one)
-        }()
-    }
     
-    private func testDrawPrimitives() {
-        let circleCount = 30000
-        var rng = FastRandom(seed: UInt64(time * 1000000))
-        var color = SIMD4<Float>.zero
-        
-        for _ in 0..<circleCount {
-            let x = rng.nextFloat(min: Float(-screenSize.width), max: Float(screenSize.width))
-            let y = rng.nextFloat(min: Float(-screenSize.height), max: Float(screenSize.height))
-            let radius = rng.nextFloat(min: 5, max: 25)
-            
-            color.x = rng.nextUnitFloat()
-            color.y = rng.nextUnitFloat()
-            color.z = rng.nextUnitFloat()
-            color.w = 1.0
-            
-            drawPrimitiveCircle(x: x, y: y, radius: radius, color: color)
-        }
-        
-        //        drawPrimitiveCircle(x: 0, y: 0, radius: 800.0, r: 255, g: 255, b: 255, a: 64)
-        //        drawPrimitiveCircle(x: 0, y: 0, radius: 512.0, r: 0, g: 255, b: 255, a: 64)
-        //        drawPrimitiveCircle(x: 0, y: 0, radius: 256.0, r: 255, g: 0, b: 255, a: 64)
-        //        drawPrimitiveCircle(x: 256, y: 256, radius: 128.0, r: 255, g: 0, b: 0, a: 64)
-        //        drawPrimitiveCircle(x: 0, y: 0, radius: 128.0, r: 0, g: 255, b: 0, a: 64)
-        //        drawPrimitiveCircle(x: -256, y: -256, radius: 128.0, r: 0, g: 0, b: 255, a: 64)
-        //        drawPrimitiveLine(x1: -800, y1: -600, x2: 800, y2: 600, thickness: 10, r: 200, g: 100, b: 0, a: 128)
-        //        drawPrimitiveRectLines(x: 0, y: 0, width: 800, height: 600, thickness: 48, r: 0, g: 255, b: 255, a: 255)
-        //        drawPrimitiveRect(x: 0, y: 0, width: 800, height: 600, r: 255, g: 0, b: 0, a: 64)
-        //        drawPrimitiveRect(x: -800, y: -600, width: 800, height: 600, r: 255, g: 0, b: 0, a: 64)
-        //        drawPrimitiveRect(x: 0, y: 0, width: 24, height: 600, r: 255, g: 0, b: 0, a: 64)
-        //        drawPrimitiveRect(x: 0, y: 0, width: 128, height: 196, r: 0, g: 255, b: 0, a: 128)
-        //        drawPrimitiveRect(x: -800, y: -600, width: 800, height: 600, r: 128, g: 255, b: 0, a: 128)
-        //        drawPrimitiveRect(x: -800, y: -600, width: 1600, height: 1200, r: 0, g: 255, b: 255, a: 32)
-        //        drawPrimitiveRoundedRect(x: 0, y: 0, width: 800, height: 600, cornerRadius: 100, r: 0, g: 0, b: 255, a: 255)
-        //        drawPrimitiveRoundedRect(x: 0, y: 0, width: 800, height: 100, cornerRadius: 100, r: 0, g: 255, b: 255, a: 255)
-        //        drawPrimitiveCircle(x: 100, y: 100, radius: 100, r: 255, g: 0, b: 0, a: 128)
-        //        drawPrimitiveRect(x: -600, y: -600, width: 1200, height: 1200, r: 255, g: 0, b: 255, a: 255)
-        //        drawPrimitiveCircle(x: 0, y: 0, radius: 600, r: 255, g: 255, b: 255, a: 255)
-        //        drawPrimitiveCircleLines(x: 0, y: 0, radius: 600, thickness: 48, r: 255, g: 0, b: 255, a: 128)
-        //        drawPrimitiveRect(x: -600, y:-600, width: 48, height: 1200, r: 0, g: 255, b: 0, a: 128)
-    }
-    
-    private func testDrawTextWithBounds() {
-        // Testing for text bounds checking
-        let fontSize: Float = 96
-        let now = Date().timeIntervalSince1970
-        let text = "Hello, SDF\nWorld!\n\n\(Int(now))"
-        let textBounds = measureTextBounds(for: text, withSize: fontSize)
-        drawPrimitiveCircle(x: -Float(textBounds.width / 2.0),
-                            y: Float(textBounds.height / 2.0),
-                            radius: 16, color: SIMD4<Float>.one)
-        drawPrimitiveRect(
-            x: -Float(textBounds.width / 2.0),
-            y: -(textBounds.height / 2.0),
-            width: textBounds.width,
-            height: textBounds.height,
-            color: SIMD4<Float>(0,1.0,1.0,0.25))
-        
-        let color: SIMD4<Float> = [0.9, 0.9, 0.1, 1.0] // Yellow
-        drawText(
-            text: text,
-            posX: -Float(textBounds.width / 2.0),
-            posY: Float(textBounds.height / 2.0),
-            fontSize: fontSize,
-            color: color,
-        )
-        
-        
-        drawText(text: "HELLO       AGAIN!!!",
-                 posX: Float(20 - screenSize.width / 2.0),
-                 posY: Float(-20 + screenSize.height / 2.0),
-                 fontSize: 48,
-                 color: [0.3, 0.2, 0.7, 1.0])
-    }
-    
-    private func testUpdateGameState() {
-        testDrawPrimitives()
-        testDrawSprites()
-        testDrawTextWithBounds()
-        
-        let wave1 = sin(time * 1.5) * 300
-        let wave2 = cos(time * 0.8) * 200
-        let wave3 = sin(time * 3.2) * 100
-        let circleX = sin(time * 2.0) * 256
-        let circleY = cos(time * 1.0) * 128
-        
-        drawSprite(spriteName: "player_2",
-                   x: wave1,
-                   y: wave2,
-                   width: 256 + wave3,
-                   height: 256 + wave3,
-                   color: SIMD4<Float>.one)
-        
-        drawPrimitiveCircle(x: circleX,
-                            y: circleY,
-                            radius: 128 + sin(time * 4.0) * 64,
-                            color: [1, 0.3, 0.5, 1])
-        
-        drawSprite(spriteName: "player_2",
-                   x: -circleX,
-                   y: -circleY,
-                   width: 128,
-                   height: 128,
-                   color: SIMD4<Float>(1, 1, 1, 1))
-        
-        let textYOffset = sin(time * 1.2) * 40
-        drawText(text: "Dynamic Text\nis Alive!",
-                 posX: -200,
-                 posY: 300 + textYOffset,
-                 fontSize: 64 + sin(time * 2.5) * 8,
-                 color: SIMD4<Float>(1, 0.8, 0.2, 1))
-        
-                
-        drawText(text: "Another Test", posX: -150, posY: -50, fontSize: 48, color: [1,0,1,1])
-
-        let scrollOffset = sin(time * 0.5) * 150
-        
-        drawText(text: "This is a much\nLonger test of a block\nOf text here and there\nAnother line here\nAnother line there\n  Here's one with 2 spaces before",
-                 posX: -600 + scrollOffset,
-                 posY: 600,
-                 fontSize: 96,
-                 color: SIMD4<Float>(0.1, 1.0, 0.5, 1.0))
-        
-        drawPrimitiveCircle(x: sin(time * 0.7) * 600,
-                            y: cos(time * 0.9) * 500,
-                            radius: 64,
-                            color: [0, 0.5, 0.5, 1])
-        
-        drawText(text: "This is a much\nLonger test of a block\nOf text here and there\nAnother line here\nAnother line there\n  Here's one with 2 spaces before",
-                 posX: -900 - scrollOffset,
-                 posY: 100,
-                 fontSize: 96,
-                 color: SIMD4<Float>(0.1, 1.0, 0.5, 1.0))
-    }
     
     // MARK: - DRAW FUNCTION
     func draw(in view: MTKView) {
@@ -651,20 +389,36 @@ class Renderer: NSObject, MTKViewDelegate {
             drawBatchCount = 0
             for index in 0..<DrawBatchType.count.rawValue { self.nextStartIndexForTypePtr[index] = 0 }
             curDrawBatchType = .none
-            atlasInstanceCount = 0
-            primitiveInstanceCount = 0
-            textVertexCount = 0
+            entityInstanceCount = 0
+            textGlyphCount = 0
 
             
-            time += 1.0 / Float(view.preferredFramesPerSecond)
-            self.testUpdateGameState()
+            let now = CACurrentMediaTime()
+            if lastFrameTimestamp > 0 {
+                time += Float(min(now - lastFrameTimestamp, 0.1))
+            }
+            lastFrameTimestamp = now
+            RendererTester.testUpdateGameState(renderer: self)
             
             /// Delay getting the currentRenderPassDescriptor until we absolutely need it to avoid
             ///   holding onto the drawable and blocking the display pipeline any longer than necessary
             let renderPassDescriptor = view.currentRenderPassDescriptor
             if let renderPassDescriptor = renderPassDescriptor, let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
                 encoder.label = "Primary Render Encoder"
-                            
+                
+                // NON-COLLIDING UNIFORMS OUTSIDE THE LOOP to avoid redundnat command encodings
+                // Entity uses Vertex Buffer Index 2. Text never touches Index 2.
+                encoder.setVertexBytes(&entityUniforms,
+                                       length: MemoryLayout<EntityUniforms>.stride,
+                                       index: BufferIndex.uniforms.rawValue)
+                
+                // Text uses Fragment Buffer Index 0. Entity uses no fragment buffers.
+                // (Note: Fragment buffers are a separate binding table from Fragment textures/samplers!)
+                var textUniforms = TextFragmentUniforms(distanceRange: Float(fontAtlas.atlas.distanceRange))
+                encoder.setFragmentBytes(&textUniforms,
+                                         length: MemoryLayout<TextFragmentUniforms>.stride,
+                                         index: 0)
+                
                 for batchIndex in 0..<drawBatchCount {
                     let batch = self.drawBatchesPtr[batchIndex]
                     assert(batch.count > 0)
@@ -674,49 +428,37 @@ class Renderer: NSObject, MTKViewDelegate {
                         fatalError("Draw Batch with type count, should never be implemented")
                     case .none:
                         fatalError("Draw Batch with type none")
-                    case .atlas:
-                        encoder.setRenderPipelineState(atlasPipelineState)
-                        encoder.setVertexBuffer(atlasVertexBuffer, offset: 0, index: BufferIndex.vertices.rawValue)
                         
-                        encoder.setVertexBuffer(atlasTriInstanceBuffer,
-                                                offset: atlasTriInstanceBufferOffset + (MemoryLayout<AtlasInstanceData>.stride * batch.startIndex),
+                    case .entity:
+                        encoder.setRenderPipelineState(entityPipelineState)
+                        encoder.setVertexBuffer(entityVertexBuffer, offset: 0, index: BufferIndex.vertices.rawValue)
+                        
+                        encoder.setVertexBuffer(entityTriInstanceBuffer,
+                                                offset: entityTriInstanceBufferOffset + (MemoryLayout<EntityInstanceData>.stride * batch.startIndex),
                                                 index: BufferIndex.instances.rawValue)
                         
                         encoder.setFragmentTexture(mainAtlasTexture, index: 0)
                         encoder.setFragmentSamplerState(atlasSamplerState, index: 0)
                         encoder.drawPrimitives(type: .triangleStrip,
                                                vertexStart: 0,
-                                               vertexCount: atlasSquareVertices.count,
-                                               instanceCount: batch.count)
-                        
-                    case .primitive:
-                        encoder.setRenderPipelineState(primitivePipelineState)
-                        encoder.setVertexBuffer(primitiveVertexBuffer, offset: 0, index: BufferIndex.vertices.rawValue)
-                        
-                        encoder.setVertexBuffer(primitiveTriInstanceBuffer,
-                                                offset: primitiveTriInstanceBufferOffset + (MemoryLayout<PrimitiveInstanceData>.stride * batch.startIndex),
-                                                index: BufferIndex.instances.rawValue)
-                        
-                        encoder.setVertexBytes(&primitiveUniforms, length: MemoryLayout<PrimitiveUniforms>.stride, index: BufferIndex.uniforms.rawValue)
-                        encoder.drawPrimitives(type: .triangleStrip,
-                                               vertexStart: 0,
-                                               vertexCount: primitiveSquareVertices.count,
+                                               vertexCount: entityBaseSquareVertices.count,
                                                instanceCount: batch.count)
                         
                     case .text:
                         encoder.setRenderPipelineState(textPipelineState)
-                        encoder.setVertexBuffer(textTriVertexBuffer,
-                                                offset: textTriInstanceBufferOffset + (MemoryLayout<TextVertex>.stride * batch.startIndex),
+                        encoder.setVertexBuffer(textTriInstanceBuffer,
+                                                offset: textTriInstanceBufferOffset + (MemoryLayout<GlyphInstanceData>.stride * batch.startIndex),
                                                 index: TextBufferIndex.vertices.rawValue)
                         var projectionMatrix = projectionMatrix
                         encoder.setVertexBytes(&projectionMatrix, length: MemoryLayout<float4x4>.stride, index: TextBufferIndex.projectionMatrix.rawValue)
                         
-                        var uniforms = TextFragmentUniforms(distanceRange: Float(fontAtlas.atlas.distanceRange))
-                        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<TextFragmentUniforms>.stride, index: 0)
                         encoder.setFragmentTexture(fontTexture, index: 0)
                         encoder.setFragmentSamplerState(textSamplerState, index: 0)
                         
-                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: batch.count)
+                        encoder.drawPrimitives(type: .triangleStrip,
+                                               vertexStart: 0,
+                                               vertexCount: 4,
+                                               instanceCount: batch.count)
                     }
                 }
                 
@@ -749,7 +491,7 @@ class Renderer: NSObject, MTKViewDelegate {
         print("drawableSizeWillChange called, \(size.debugDescription)")
         screenSize = size
         projectionMatrix = float4x4.pixelSpaceProjection(screenWidth: Float(size.width), screenHeight: Float(size.height))
-        primitiveUniforms = PrimitiveUniforms(projectionMatrix: projectionMatrix)
+        entityUniforms = EntityUniforms(projectionMatrix: projectionMatrix)
     }
     
     @inline(__always)
@@ -769,8 +511,11 @@ class Renderer: NSObject, MTKViewDelegate {
         
         // Fast path: return early
         if curType == type {
+            let newEndIndex = nextStartIndex + increment
+            precondition(type == .entity ? newEndIndex <= entityMaxInstanceCount : newEndIndex <= textMaxGlyphCount,
+                         "Buffer overflow for batch type \(type)")
             drawBatchesPtr[batchIndex - 1].count += increment
-            nextStartIndexForTypePtr[type.rawValue] = nextStartIndex + increment
+            nextStartIndexForTypePtr[type.rawValue] = newEndIndex
             return nextStartIndex
         }
         
@@ -782,177 +527,281 @@ class Renderer: NSObject, MTKViewDelegate {
         if misalignment != 0 {
             nextStartIndex += alignmentCount - misalignment
         }
-        assert(type == .atlas ? (nextStartIndex + increment) < atlasMaxInstanceCount : true)
-        assert(type == .primitive ? (nextStartIndex + increment) < primitiveMaxInstanceCount : true)
-        assert(type == .text ? (nextStartIndex + increment) < textMaxVertexCount : true)
+        
+        let newEndIndex = nextStartIndex + increment
+        precondition(drawBatchCount < drawBatchMaxCount, "Exceeded drawBatchMaxCount")
+        precondition(type == .entity ? newEndIndex <= entityMaxInstanceCount : newEndIndex <= textMaxGlyphCount,
+                     "Buffer overflow for batch type \(type)")
         
         curDrawBatchType = type
         drawBatchesPtr[batchIndex] = DrawBatch(type: type, startIndex: nextStartIndex, count: increment)
         drawBatchCount += 1
         
-        nextStartIndexForTypePtr[type.rawValue] = nextStartIndex + increment
+        nextStartIndexForTypePtr[type.rawValue] = newEndIndex
         return nextStartIndex
     }
     
     // MARK: - ATLAS DRAWING FUNCTIONS
-    private func drawSprite(spriteName: String, x: Float, y: Float, width: Float, height: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8, rotationRadians: Float = 0) {
+    func drawSprite(spriteName: String, x: Float, y: Float, width: Float, height: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8, rotationRadians: Float = 0) {
         drawSprite(spriteName: spriteName, x: x, y: y, width: width, height: height, color: colorFromBytes(r: r, g: g, b: b, a: a), rotationRadians: rotationRadians)
     }
-    private func drawSprite(spriteName: String, x: Float, y: Float, width: Float, height: Float, color: SIMD4<Float>, rotationRadians: Float = 0) {
+    func drawSprite(spriteName: String, x: Float, y: Float, width: Float, height: Float, color: SIMD4<Float>, rotationRadians: Float = 0) {
         // TODO: Handle if from another atlas
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .atlas, increment: 1)
-        let uvRect = mainAtlasUVRects[spriteName]!
-        atlasInstancesPtr[index] = AtlasInstanceData(
-            transform: projectionMatrix *
-                float4x4(tx: x, ty: y) *
-                float4x4(rotationZ: rotationRadians) *
-                float4x4(scaleX: width, scaleY: height),
+        let index = addToDrawBatchAndGetAdjustedIndex(type: .entity, increment: 1)
+        guard let uvRect = mainAtlasUVRects[spriteName] else {
+            assertionFailure("Missing sprite: \(spriteName)")
+            return
+        }
+        entityInstancesPtr[index] = EntityInstanceData(
+            transform: float4x4(tx: x, ty: y, scaleX: width, scaleY: height, rotationZ: rotationRadians),
             color: color,
-            uvMin: uvRect.minUV,
-            uvMax: uvRect.maxUV)
-        atlasInstanceCount += 1
+            atlasUVs: SIMD4<Float>(uvRect.minUV.x, uvRect.minUV.y, uvRect.maxUV.x, uvRect.maxUV.y), // Pass UVs here
+            sdfParams: .zero,
+            shapeType: ShapeType.atlas.rawValue)
+        entityInstanceCount += 1
     }
     
     // MARK: - PRIMITIVE DRAWING FUNCTIONS
-    private func drawPrimitiveCircle(x: Float, y: Float, radius: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
-        drawPrimitiveCircle(x: x, y: y, radius: radius, color: colorFromBytes(r: r, g: g, b: b, a: a))
-    }
-    private func drawPrimitiveCircle(x: Float, y: Float, radius: Float, color: SIMD4<Float>) {
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .primitive, increment: 1)
-        primitiveInstancesPtr[index] = PrimitiveInstanceData(
-            transform: float4x4(tx: x, ty: y) * float4x4(scaleXY: (radius * 2)),
+    func drawMorph(x: Float, y: Float, width: Float, height: Float, cornerRadius: Float, color: SIMD4<Float>, rotationRadians: Float = 0) {
+        let index = addToDrawBatchAndGetAdjustedIndex(type: .entity, increment: 1)
+        entityInstancesPtr[index] = EntityInstanceData(
+            transform: float4x4(tx: x, ty: y, scaleX: width, scaleY: height, rotationZ: rotationRadians),
             color: color,
-            shapeType: ShapeType.circle.rawValue,
-            sdfParams: SIMD4<Float>(radius, 0.5, 0, 0) // hardcode edge softness to 0.5
+            atlasUVs: .zero,
+            sdfParams: SIMD4<Float>(width / 2.0, height / 2.0, cornerRadius, 0),
+            shapeType: ShapeType.roundBoxSDF.rawValue,
+            __padding: (0, 0, 0)
         )
-        primitiveInstanceCount += 1
+        entityInstanceCount += 1
     }
     
-    private func drawPrimitiveCircleLines(x: Float, y: Float, radius: Float, thickness:Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
-        drawPrimitiveCircle(x: x, y: y, radius: radius, color: colorFromBytes(r: r, g: g, b: b, a: a))
-    }
-    private func drawPrimitiveCircleLines(x: Float, y: Float, radius: Float, thickness:Float, color: SIMD4<Float>) {
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .primitive, increment: 1)
-        primitiveInstancesPtr[index] = PrimitiveInstanceData(
-            transform: float4x4(tx: x, ty: y) * float4x4(scaleXY: (radius * 2)),
+    func drawMorphLines(x: Float, y: Float, width: Float, height: Float, cornerRadius: Float, thickness: Float, color: SIMD4<Float>, rotationRadians: Float = 0) {
+        let index = addToDrawBatchAndGetAdjustedIndex(type: .entity, increment: 1)
+        entityInstancesPtr[index] = EntityInstanceData(
+            transform: float4x4(tx: x, ty: y, scaleX: width, scaleY: height, rotationZ: rotationRadians),
             color: color,
-            shapeType: ShapeType.circleLines.rawValue,
-            sdfParams: SIMD4<Float>(radius, 0.5, thickness / 2.0, 0) // hardcode edge softness to 0.5
+            atlasUVs: .zero,
+            sdfParams: SIMD4<Float>(width / 2.0, height / 2.0, cornerRadius, thickness),
+            shapeType: ShapeType.roundBoxSDFLines.rawValue,
+            __padding: (0, 0, 0)
         )
-        primitiveInstanceCount += 1
+        entityInstanceCount += 1
     }
     
-    private func drawPrimitiveLine(x1: Float, y1: Float, x2: Float, y2: Float, thickness: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
-        drawPrimitiveLine(x1: x1, y1: y1, x2: x2, y2: y2, thickness: thickness, color: colorFromBytes(r: r, g: g, b: b, a: a))
+    // Circles
+    func drawEntityCircle(x: Float, y: Float, radius: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        drawMorph(x: x, y: y, width: radius * 2, height: radius * 2, cornerRadius: radius, color: colorFromBytes(r: r, g: g, b: b, a: a))
     }
-    private func drawPrimitiveLine(x1: Float, y1: Float, x2: Float, y2: Float, thickness: Float, color: SIMD4<Float>) {
+    func drawEntityCircle(x: Float, y: Float, radius: Float, color: SIMD4<Float>) {
+        drawMorph(x: x, y: y, width: radius * 2, height: radius * 2, cornerRadius: radius, color: color)
+    }
+    
+    func drawEntityCircleLines(x: Float, y: Float, radius: Float, thickness: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        drawMorphLines(x: x, y: y, width: radius * 2, height: radius * 2, cornerRadius: radius, thickness: thickness, color: colorFromBytes(r: r, g: g, b: b, a: a))
+    }
+    func drawEntityCircleLines(x: Float, y: Float, radius: Float, thickness: Float, color: SIMD4<Float>) {
+        drawMorphLines(x: x, y: y, width: radius * 2, height: radius * 2, cornerRadius: radius, thickness: thickness, color: color)
+    }
+    
+    // Lines (Automatically calculates rotation and pipes to morph)
+    func drawEntityLine(x1: Float, y1: Float, x2: Float, y2: Float, thickness: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        drawEntityLine(x1: x1, y1: y1, x2: x2, y2: y2, thickness: thickness, color: colorFromBytes(r: r, g: g, b: b, a: a))
+    }
+    func drawEntityLine(x1: Float, y1: Float, x2: Float, y2: Float, thickness: Float, color: SIMD4<Float>) {
         let dx = x2 - x1
         let dy = y2 - y1
         let length = sqrt(dx * dx + dy * dy)
         let angle = atan2(dy, dx)
-        
-        // Center between endpoints
         let cx = (x1 + x2) * 0.5
         let cy = (y1 + y2) * 0.5
         
-        // Build transform: scale -> rotate -> translate
-        // Multiply: translate * rotation * scale
-        let transform = float4x4(tx: cx, ty: cy) *
-        float4x4(rotationZ: angle) *
-        float4x4(scaleX: length, scaleY: thickness)
-        
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .primitive, increment: 1)
-        primitiveInstancesPtr[index] = PrimitiveInstanceData(
-            transform: transform,
-            color: color,
-            shapeType: ShapeType.rect.rawValue,
-            sdfParams: SIMD4<Float>(0, 0, 0, 0)
-        )
-        primitiveInstanceCount += 1
+        drawMorph(x: cx, y: cy, width: length, height: thickness, cornerRadius: 0, color: color, rotationRadians: angle)
     }
     
-    private func drawPrimitiveRect(x: Float, y: Float, width: Float, height: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
-        drawPrimitiveRect(x: x, y: y, width: width, height: height, color: colorFromBytes(r: r, g: g, b: b, a: a))
+    // Rects (Shifts X/Y anchor by half-width/height to maintain legacy top-left bounding logic)
+    func drawEntityRect(x: Float, y: Float, width: Float, height: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        drawMorph(x: x + (width / 2.0), y: y + (height / 2.0), width: width, height: height, cornerRadius: 0, color: colorFromBytes(r: r, g: g, b: b, a: a))
     }
-    private func drawPrimitiveRect(x: Float, y: Float, width: Float, height: Float, color: SIMD4<Float>) {
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .primitive, increment: 1)
-        primitiveInstancesPtr[index] = PrimitiveInstanceData(
-            transform: float4x4(tx: x + (width / 2.0), ty: y + (height / 2.0)) * float4x4(scaleX: width, scaleY: height),
-            color: color,
-            shapeType: ShapeType.rect.rawValue,
-            sdfParams: SIMD4<Float>(0, 0, 0, 0) // not used for rects
-        )
-        primitiveInstanceCount += 1
+    func drawEntityRect(x: Float, y: Float, width: Float, height: Float, color: SIMD4<Float>) {
+        drawMorph(x: x + (width / 2.0), y: y + (height / 2.0), width: width, height: height, cornerRadius: 0, color: color)
     }
     
-    private func drawPrimitiveRoundedRect(x: Float, y: Float, width: Float, height: Float, cornerRadius: Float,
-                                  r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
-        drawPrimitiveRoundedRect(x: x, y: y, width: width, height: height, cornerRadius: cornerRadius,
-                                 color: colorFromBytes(r: r, g: g, b: b, a: a))
+    func drawEntityRoundedRect(x: Float, y: Float, width: Float, height: Float, cornerRadius: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        drawMorph(x: x + (width / 2.0), y: y + (height / 2.0), width: width, height: height, cornerRadius: cornerRadius, color: colorFromBytes(r: r, g: g, b: b, a: a))
     }
-    private func drawPrimitiveRoundedRect(x: Float, y: Float, width: Float, height: Float, cornerRadius: Float, color: SIMD4<Float>) {
-        let halfWidth = width / 2.0
-        let halfHeight = height / 2.0
-        
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .primitive, increment: 1)
-        primitiveInstancesPtr[index] = PrimitiveInstanceData(
-            transform: float4x4(tx: x + halfWidth, ty: y + halfHeight) * float4x4(scaleX: width, scaleY: height),
-            color: color,
-            shapeType: ShapeType.roundedRect.rawValue,
-            sdfParams: SIMD4<Float>(halfWidth, halfHeight, cornerRadius, 0)
-        )
-        primitiveInstanceCount += 1
+    func drawEntityRoundedRect(x: Float, y: Float, width: Float, height: Float, cornerRadius: Float, color: SIMD4<Float>) {
+        drawMorph(x: x + (width / 2.0), y: y + (height / 2.0), width: width, height: height, cornerRadius: cornerRadius, color: color)
     }
     
-    private func drawPrimitiveRectLines(x: Float, y: Float, width: Float, height: Float, thickness: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
-        drawPrimitiveRectLines(x: x, y: y, width: width, height: height, thickness: thickness, color: colorFromBytes(r: r, g: g, b: b, a: a))
+    func drawEntityRectLines(x: Float, y: Float, width: Float, height: Float, thickness: Float, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        drawMorphLines(x: x + (width / 2.0), y: y + (height / 2.0), width: width, height: height, cornerRadius: 0, thickness: thickness, color: colorFromBytes(r: r, g: g, b: b, a: a))
     }
-    private func drawPrimitiveRectLines(x: Float, y: Float, width: Float, height: Float, thickness: Float, color: SIMD4<Float>) {
-        let halfWidth = width / 2.0
-        let halfHeight = height / 2.0
-        
-        let index = addToDrawBatchAndGetAdjustedIndex(type: .primitive, increment: 1)
-        primitiveInstancesPtr[index] = PrimitiveInstanceData(
-            transform: float4x4(tx: x + halfWidth, ty: y + halfHeight) * float4x4(scaleX: width, scaleY: height),
-            color: color,
-            shapeType: ShapeType.rectLines.rawValue,
-            sdfParams: SIMD4<Float>(halfWidth, halfHeight, thickness, 0)
-        )
-        primitiveInstanceCount += 1
+    func drawEntityRectLines(x: Float, y: Float, width: Float, height: Float, thickness: Float, color: SIMD4<Float>) {
+        drawMorphLines(x: x + (width / 2.0), y: y + (height / 2.0), width: width, height: height, cornerRadius: 0, thickness: thickness, color: color)
     }
-    // MARK: - Text Drawing Functions
-    private func drawText(text: String,
+    
+    
+    // MARK: - Text Mesh Building (Explicit Caller-Owned Cache)
+    func makeTextMesh(for text: String) -> TextMesh {
+        var glyphs: [LocalGlyph] = []
+        let size = buildLocalGlyphs(for: text, into: &glyphs)
+        return TextMesh(text: text, glyphs: glyphs, unscaledSize: size)
+    }
+    
+    func updateTextMesh(_ mesh: inout TextMesh, text: String) {
+        guard mesh.text != text else { return }
+        mesh.text = text
+        mesh.unscaledSize = buildLocalGlyphs(for: text, into: &mesh.glyphs)
+    }
+    
+    // MARK: - Text Drawing (Cached Instanced SIMD Path)
+    func drawText(_ mesh: TextMesh,
                   posX: Float, posY: Float,
                   fontSize: Float,
                   color: SIMD4<Float>) {
+        guard !mesh.isEmpty else { return }
         
-        // TODO: Assert precondition that not beyond certain point in text.
-        guard !text.isEmpty else { return }
+        let count = mesh.glyphs.count
+        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: count)
+        let origin = SIMD4<Float>(posX, posY, posX, posY)
+        let dst = textGlyphInstancesPtr.advanced(by: startIndex)
         
-        let vertices = buildMesh(for: text, posX: posX, posY: posY, withSize: fontSize, color: color)
-        guard !vertices.isEmpty else { return }
-        
-        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: vertices.count)
-        for index in 0..<vertices.count {
-            textVertexBufferPtr[startIndex + index] = vertices[index]
+        mesh.glyphs.withUnsafeBufferPointer { src in
+            for i in 0..<count {
+                let g = src[i]
+                dst[i] = GlyphInstanceData(
+                    posRect: origin + g.posRect * fontSize,
+                    uvRect: g.uvRect,
+                    textColor: color
+                )
+            }
         }
-        textVertexCount += vertices.count
+        textGlyphCount += count
     }
-
     
-    private func buildMesh(for text: String, posX: Float, posY: Float, withSize fontSize: Float, color: SIMD4<Float>) -> [TextVertex] {
-        var vertices: [TextVertex] = []
+    // MARK: - Text Drawing (Zero-Allocation Direct Instanced Path)
+    func drawText(text: String,
+                  posX: Float, posY: Float,
+                  fontSize: Float,
+                  color: SIMD4<Float>) {
+        let maxGlyphs = text.unicodeScalars.count
+        guard maxGlyphs > 0 else { return }
+        
+        let prevBatchType = curDrawBatchType
+        let startIndex = addToDrawBatchAndGetAdjustedIndex(type: .text, increment: maxGlyphs)
+        let dst = textGlyphInstancesPtr.advanced(by: startIndex)
+        
+        let actualCount = writeDirectGlyphs(
+            for: text,
+            posX: posX,
+            posY: posY,
+            fontSize: fontSize,
+            color: color,
+            destPtr: dst
+        )
+        
+        // Reclaim unused buffer slots if whitespace/control characters were skipped
+        if actualCount < maxGlyphs {
+            let unused = maxGlyphs - actualCount
+            nextStartIndexForTypePtr[DrawBatchType.text.rawValue] -= unused
+            
+            if actualCount == 0 && prevBatchType != .text {
+                drawBatchCount -= 1
+                curDrawBatchType = drawBatchCount > 0 ? drawBatchesPtr[drawBatchCount - 1].type : .none
+            } else {
+                drawBatchesPtr[drawBatchCount - 1].count -= unused
+            }
+        }
+        
+        textGlyphCount += actualCount
+    }
+    
+    private func buildLocalGlyphs(for text: String, into glyphs: inout [LocalGlyph]) -> SIMD2<Float> {
+        glyphs.removeAll(keepingCapacity: true)
+        guard !text.isEmpty else { return .zero }
+        glyphs.reserveCapacity(text.unicodeScalars.count)
+        
         let atlasWidth = Float(fontAtlas.atlas.width)
         let atlasHeight = Float(fontAtlas.atlas.height)
+        let invEmSize = 1.0 / Float(fontAtlas.metrics.emSize)
         
-        let scale = Float(fontSize) / Float(fontAtlas.metrics.emSize)
+        let lineHeight = Float(fontAtlas.metrics.lineHeight) * invEmSize
+        let ascender = Float(fontAtlas.metrics.ascender) * invEmSize
+        
+        var cursorX: Float = 0
+        var cursorY: Float = -ascender
+        var maxXInLine: Float = 0
+        var maxLineWidth: Float = 0
+        var lineCount = 1
+        var previousChar: UInt32 = 0
+        
+        for char in text.unicodeScalars {
+            if char == "\n" {
+                maxLineWidth = max(maxLineWidth, maxXInLine)
+                cursorX = 0
+                maxXInLine = 0
+                cursorY -= lineHeight
+                lineCount += 1
+                previousChar = 0
+                continue
+            }
+            
+            let unicode = char.value
+            if previousChar != 0 {
+                let key = (UInt64(previousChar) << 32) | UInt64(unicode)
+                if let kern = fontKerning[key] {
+                    cursorX += Float(kern.advance) * invEmSize
+                }
+            }
+            
+            guard let glyph = fontGlyphs[unicode] else {
+                previousChar = 0
+                continue
+            }
+            
+            if let plane = glyph.planeBounds, let atlas = glyph.atlasBounds {
+                let x0 = cursorX + Float(plane.left) * invEmSize
+                let y0 = cursorY + Float(plane.bottom) * invEmSize
+                let x1 = cursorX + Float(plane.right) * invEmSize
+                let y1 = cursorY + Float(plane.top) * invEmSize
+                
+                maxXInLine = max(maxXInLine, x1)
+                
+                let u0 = Float(atlas.left) / atlasWidth
+                let u1 = Float(atlas.right) / atlasWidth
+                let v0 = Float(atlasHeight - Float(atlas.top)) / atlasHeight
+                let v1 = Float(atlasHeight - Float(atlas.bottom)) / atlasHeight
+                
+                glyphs.append(LocalGlyph(
+                    posRect: SIMD4<Float>(x0, y0, x1, y1),
+                    uvRect: SIMD4<Float>(u0, v0, u1, v1)
+                ))
+            } else {
+                maxXInLine = max(maxXInLine, cursorX + Float(glyph.advance) * invEmSize)
+            }
+            
+            cursorX += Float(glyph.advance) * invEmSize
+            previousChar = unicode
+        }
+        
+        return SIMD2<Float>(max(maxLineWidth, maxXInLine), Float(lineCount) * lineHeight)
+    }
+    
+    private func writeDirectGlyphs(for text: String,
+                                   posX: Float, posY: Float,
+                                   fontSize: Float,
+                                   color: SIMD4<Float>,
+                                   destPtr: UnsafeMutablePointer<GlyphInstanceData>) -> Int {
+        let atlasWidth = Float(fontAtlas.atlas.width)
+        let atlasHeight = Float(fontAtlas.atlas.height)
+        let scale = fontSize / Float(fontAtlas.metrics.emSize)
         let lineHeight = Float(fontAtlas.metrics.lineHeight) * scale
         let ascender = Float(fontAtlas.metrics.ascender) * scale
         
         var cursorX = posX
-        var cursorY = posY - ascender // shift down so top of first line is at origin.y
-        
+        var cursorY = posY - ascender
         var previousChar: UInt32 = 0
+        var glyphIndex = 0
         
         for char in text.unicodeScalars {
             if char == "\n" {
@@ -963,8 +812,6 @@ class Renderer: NSObject, MTKViewDelegate {
             }
             
             let unicode = char.value
-            
-            // Kerning
             if previousChar != 0 {
                 let key = (UInt64(previousChar) << 32) | UInt64(unicode)
                 if let kern = fontKerning[key] {
@@ -976,89 +823,31 @@ class Renderer: NSObject, MTKViewDelegate {
                 previousChar = unicode
                 continue
             }
-
-            // Skip rendering, but still apply advance if glyph has no visible bounds (e.g. space)
+            
             if let plane = glyph.planeBounds, let atlas = glyph.atlasBounds {
                 let x0 = cursorX + Float(plane.left) * scale
                 let y0 = cursorY + Float(plane.bottom) * scale
                 let x1 = cursorX + Float(plane.right) * scale
                 let y1 = cursorY + Float(plane.top) * scale
-
+                
                 let u0 = Float(atlas.left) / atlasWidth
                 let u1 = Float(atlas.right) / atlasWidth
                 let v0 = Float(atlasHeight - Float(atlas.top)) / atlasHeight
                 let v1 = Float(atlasHeight - Float(atlas.bottom)) / atlasHeight
-
-                let topLeft     = TextVertex(position: [x0, y1], uv: [u0, v0], textColor: color)
-                let topRight    = TextVertex(position: [x1, y1], uv: [u1, v0], textColor: color)
-                let bottomLeft  = TextVertex(position: [x0, y0], uv: [u0, v1], textColor: color)
-                let bottomRight = TextVertex(position: [x1, y0], uv: [u1, v1], textColor: color)
-
-                vertices.append(contentsOf: [
-                    bottomLeft, bottomRight, topRight,
-                    bottomLeft, topRight, topLeft
-                ])
+                
+                destPtr[glyphIndex] = GlyphInstanceData(
+                    posRect: SIMD4<Float>(x0, y0, x1, y1),
+                    uvRect: SIMD4<Float>(u0, v0, u1, v1),
+                    textColor: color
+                )
+                glyphIndex += 1
             }
-
-            // Always apply advance even if glyph wasn't rendered (e.g. space)
+            
             cursorX += Float(glyph.advance) * scale
             previousChar = unicode
         }
         
-        return vertices
-    }
-    
-    public func measureTextBounds(for text: String, withSize fontSize: Float) -> (width: Float, height: Float) {
-        let scale = fontSize / Float(fontAtlas.metrics.emSize)
-        let lineHeight = Float(fontAtlas.metrics.lineHeight) * scale
-        
-        var maxXInLine: Float = 0
-        var maxLineWidth: Float = 0
-        var cursorX: Float = 0
-        var lineCount = 1
-        
-        var previousChar: UInt32 = 0
-        
-        for char in text.unicodeScalars {
-            if char == "\n" {
-                maxLineWidth = max(maxLineWidth, maxXInLine)
-                cursorX = 0
-                maxXInLine = 0
-                lineCount += 1
-                previousChar = 0
-                continue
-            }
-            
-            let unicode = char.value
-            
-            if previousChar != 0 {
-                let key = (UInt64(previousChar) << 32) | UInt64(unicode)
-                if let kern = fontKerning[key] {
-                    cursorX += Float(kern.advance) * scale
-                }
-            }
-            
-            if let glyph = fontGlyphs[unicode] {
-                // Even if no planeBounds, space still moves the cursor
-                if let plane = glyph.planeBounds {
-                    let glyphRight = cursorX + Float(plane.right) * scale
-                    maxXInLine = max(maxXInLine, glyphRight)
-                } else {
-                    // Approximate advance-only glyphs to still extend line length
-                    let glyphRight = cursorX + Float(glyph.advance) * scale
-                    maxXInLine = max(maxXInLine, glyphRight)
-                }
-                
-                cursorX += Float(glyph.advance) * scale
-            }
-            
-            previousChar = unicode
-        }
-        
-        let textWidth = max(maxLineWidth, maxXInLine)
-        let textHeight = Float(lineCount) * lineHeight
-        
-        return (textWidth, textHeight)
+        return glyphIndex
     }
 }
 
@@ -1092,6 +881,17 @@ extension float4x4 {
         columns.1.y = cos(angle)
     }
     
+    // NOTE: Use this if possible, most efficient!
+    init(tx: Float, ty: Float, scaleX: Float, scaleY: Float, rotationZ angle: Float) {
+        let c = cos(angle)
+        let s = sin(angle)
+        
+        self = matrix_identity_float4x4
+        self.columns.0 = SIMD4<Float>(c * scaleX, s * scaleX, 0, 0)
+        self.columns.1 = SIMD4<Float>(-s * scaleY, c * scaleY, 0, 0)
+        self.columns.3 = SIMD4<Float>(tx, ty, 0, 1)
+    }
+    
     static func pixelSpaceProjection(screenWidth: Float, screenHeight: Float) -> float4x4 {
         let scaleX = 2.0 / screenWidth
         let scaleY = 2.0 / screenHeight
@@ -1101,6 +901,24 @@ extension float4x4 {
             SIMD4<Float>(     0,      0, 1, 0),
             SIMD4<Float>(     0,      0, 0, 1)
         ))
+    }
+}
+
+// MARK: - Text Structs
+struct LocalGlyph {
+    var posRect: SIMD4<Float> // x0, y0, x1, y1 (normalized by emSize)
+    var uvRect: SIMD4<Float>  // u0, v0, u1, v1
+}
+
+struct TextMesh {
+    fileprivate(set) var text: String
+    fileprivate var glyphs: [LocalGlyph]
+    fileprivate(set) var unscaledSize: SIMD2<Float>
+    
+    var isEmpty: Bool { glyphs.isEmpty }
+    
+    func measureBounds(fontSize: Float) -> (width: Float, height: Float) {
+        return (unscaledSize.x * fontSize, unscaledSize.y * fontSize)
     }
 }
 

@@ -5,15 +5,14 @@ I wanted to try my hand at creating a platform layer for both MacOS and iOS wher
 Additionally, I wanted everything of this platform layer to be kept in Xcode, so that I could use native frameworks like GameController and GameKit.
 
 In this project there are:
-- 3 main shader types
-  - SDF based primitives
-  - Single sprite atlas textures
-  - MSDF based text
-- Drawcalls are batched by shader types automatically,
+- 2 main shader pipelines (merged down from 3!)
+  - Unified Entity "uber-shader" that handles both SDF based primitives (using a universal rounded-box SDF that supports shape morphing) and single sprite atlas textures 
+  - MSDF based text (with support for cached `TextMesh` objects so static text doesn't need to be rebuilt every frame) 
+- Drawcalls are batched by shader pipeline automatically — since primitives and sprites share the Entity pipeline, you can interleave shapes, lines, and textured quads into a single draw call without breaking batches, 
 - Native iOS and native MacOS targets
-	- MacOS has swift and CPP targets. Swift one is more to align with iOS to make it easier to port over iOS games with mac. CPP is for much higher power or if you are more used to C / C++ in general.
-	- NOTE: c++ only used for the MacOS CPP target
-- Max text, primitives, and textured quad draw limits.
+  - MacOS has swift and CPP targets. Swift one is more to align with iOS to make it easier to port over iOS games with mac. CPP is for much higher power or if you are more used to C / C++ in general.
+  - NOTE: c++ only used for the MacOS CPP target (both Swift and CPP targets share the same `.metal` shaders, `ShaderTypes.h`, and resource files)
+- Max entity (primitives + textured quads) instance limits and text vertex draw limits. You may choose to modify them according to your target device support.
 
 ## What NOT to expect:
 - Super clean industry practice commits and code.
@@ -29,7 +28,6 @@ In this project there are:
 - Have a metal-cpp version for iOS target (currently metal-cpp source from apple is only for AppKit not UIKit)
 - Figure out how to properly make swift arrays faster, bypassing all safety checks to match performance of metal-cpp
 - Extend TextureAtlas shader pipeline to support multiple textures.
-- Combine all 3 shaders into 1, and get rid of the draw call type batching system (since there's no longer any need for it).
 
 # External Tools used:
 ## Font to MSDF font files
